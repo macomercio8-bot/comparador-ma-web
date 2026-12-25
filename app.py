@@ -1,165 +1,252 @@
-﻿import io, os, re, shutil, tempfile
+import io
+import os
+import re
+import shutil
+import tempfile
 from decimal import Decimal
 from typing import Optional
+
+import openpyxl
+import requests
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from openpyxl.cell.cell import MergedCell
-import openpyxl
-import requests
 
 app = FastAPI(title="Comparador MA Comércio - Web")
-APP_PASSWORD = os.getenv("APP_PASSWORD", "")
-TINY_TOKEN = os.getenv("TINY_API_TOKEN", "")
+APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
+TINY_TOKEN = os.getenv("TINY_API_TOKEN", "").strip()
+
 
 def check_auth(pwd: Optional[str]):
-    if APP_PASSWORD and pwd != APP_PASSWORD:
+    if APP_PASSWORD and (pwd or "").strip() != APP_PASSWORD:
         raise HTTPException(status_code=401, detail="Senha inválida.")
+
 
 @app.get("/health")
 def health():
     return {"status": "ok", "tiny_token_configured": bool(TINY_TOKEN)}
 
-@app.get("/", response_class=HTMLResponse)
-def home():
-    return """
-<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Comparador MA Comércio</title>
-<style>
-body{font-family:Segoe UI,Arial,sans-serif;max-width:780px;margin:32px auto;padding:0 16px;background:#f4f6f9;color:#1f2937}
-.box{background:#fff;padding:20px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:18px}
-input,button{padding:9px 12px;border-radius:6px;border:1px solid #cbd5e1;font-size:14px}
-button{background:#155e35;color:#fff;border:none;font-weight:700;cursor:pointer}
-.row{margin:10px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-</style></head><body>
-<h2>Comparador MA Comércio (Online)</h2>
-<div class="box">
-  <div class="row"><label>Senha do app:</label><input id="pwd" type="password" placeholder="APP_PASSWORD (se configurada)"></div>
-  <div class="row"><button type="button" onclick="testTiny()">Testar Conexão Tiny API</button><span id="tinyStatus"></span></div>
-</div>
-<div class="box">
-  <h3>Atualizar Promoção Mercado Livre</h3>
-  <form id="promoForm" action="/api/promo/sync" method="post" enctype="multipart/form-data">
-    <input type="hidden" name="pwd" id="pwdHidden">
-    <div class="row"><label>Promoção antiga (.xlsx):</label><input type="file" name="old_file" accept=".xlsx" required></div>
-    <div class="row"><label>Nova promoção (.xlsx):</label><input type="file" name="new_file" accept=".xlsx" required></div>
-    <div class="row"><button type="submit">Gerar Nova Promoção Idêntica</button></div>
-  </form>
-</div>
-<script>
-document.getElementById('promoForm').addEventListener('submit', () => {
-  document.getElementById('pwdHidden').value = document.getElementById('pwd').value;
-});
-async function testTiny(){
-  const pwd = document.getElementById('pwd').value;
-  const r = await fetch('/api/tiny/ping', {headers: {'x-app-password': pwd}});
-  const j = await r.json();
-  document.getElementById('tinyStatus').innerText = r.ok ? ('OK - ' + (j.status || 'conectado')) : ('Erro: ' + (j.detail || r.status));
-}
-</script></body></html>
-"""
 
 @app.get("/api/tiny/ping")
 def tiny_ping(x_app_password: Optional[str] = Header(default=None)):
     check_auth(x_app_password)
     if not TINY_TOKEN:
-        raise HTTPException(status_code=400, detail="TINY_API_TOKEN não configurado no Render.")
-    resp = requests.post(
-        "https://api.tiny.com.br/api2/produtos.pesquisa.php",
-        data={"token": TINY_TOKEN, "formato": "json", "pesquisa": "DS"},
-        timeout=20,
-    )
-    data = resp.json()
-    retorno = data.get("retorno", {})
-    return JSONResponse({"status": retorno.get("status"), "total_produtos": len(retorno.get("produtos", []))})
-
-def set_merged_safe(ws, r: int, c: int, val):
-    cell = ws.cell(r, c)
-    if isinstance(cell, MergedCell):
-        for rng in ws.merged_cells.ranges:
-            if rng.min_row <= r <= rng.max_row and rng.min_col <= c <= rng.max_col:
-                ws.cell(rng.min_row, rng.min_col).value = val
-                return
-        return
-    cell.value = val
-
-@app.post("/api/promo/sync")
-def sync_promo(
-    old_file: UploadFile = File(...),
-    new_file: UploadFile = File(...),
-    pwd: Optional[str] = Form(default=None),
-):
-    check_auth(pwd)
-    with tempfile.TemporaryDirectory() as td:
-        old_path = os.path.join(td, "old.xlsx")
-        new_path = os.path.join(td, "new.xlsx")
-        with open(old_path, "wb") as f: shutil.copyfileobj(old_file.file, f)
-        with open(new_path, "wb") as f: shutil.copyfileobj(new_file.file, f)
-
-        wb_old = openpyxl.load_workbook(old_path, data_only=True, read_only=True)
-        ws_old = wb_old["Promoções"] if "Promoções" in wb_old.sheetnames else wb_old.active
-
-        def find_hdr(rows):
-            for idx, row in enumerate(rows[:12], 1):
-                vals = {str(v or "").strip().lower(): i + 1 for i, v in enumerate(row)}
-                if any("mero do an" in k for k in vals) or "sku" in vals:
-                    return idx, vals
-            return 2, {}
-
-        old_rows = list(ws_old.iter_rows(values_only=True))
-        wb_old.close()
-        r_old, h_old = find_hdr(old_rows)
-        c_mlb_o = next((v for k, v in h_old.items() if "mero do an" in k), 2)
-        c_sku_o = next((v for k, v in h_old.items() if k == "sku" or "(sku)" in k), 3)
-        c_pct_o = next((v for k, v in h_old.items() if "porcentagem" in k), 7)
-        c_fin_o = next((v for k, v in h_old.items() if "preço final" in k), 8)
-        c_st_o = next((v for k, v in h_old.items() if "status da promo" in k), 14)
-
-        active_set = {"ativo", "aplicado"}
-        by_mlb, by_sku = {}, {}
-        for row in old_rows[r_old:]:
-            if not row: continue
-            st = str(row[c_st_o - 1] if c_st_o - 1 < len(row) else "" or "").strip().lower()
-            if st not in active_set: continue
-            mlb = str(row[c_mlb_o - 1] if c_mlb_o - 1 < len(row) else "" or "").strip().upper()
-            sku = str(row[c_sku_o - 1] if c_sku_o - 1 < len(row) else "" or "").strip().upper()
-            pct = row[c_pct_o - 1] if c_pct_o - 1 < len(row) else None
-            fin = row[c_fin_o - 1] if c_fin_o - 1 < len(row) else None
-            if mlb: by_mlb[mlb] = (pct, fin)
-            if sku: by_sku[sku] = (pct, fin)
-
-        wb_new = openpyxl.load_workbook(new_path)
-        ws_new = wb_new["Promoções"] if "Promoções" in wb_new.sheetnames else wb_new.active
-        new_rows = [[ws_new.cell(r, c).value for c in range(1, ws_new.max_column + 1)] for r in range(1, min(13, ws_new.max_row + 1))]
-        r_new, h_new = find_hdr(new_rows)
-        c_mlb_n = next((v for k, v in h_new.items() if "mero do an" in k), 2)
-        c_sku_n = next((v for k, v in h_new.items() if k == "sku" or "(sku)" in k), 3)
-        c_orig_n = next((v for k, v in h_new.items() if "preço original" in k), 6)
-        c_pct_n = next((v for k, v in h_new.items() if "porcentagem" in k), 7)
-        c_fin_n = next((v for k, v in h_new.items() if "preço final" in k), 8)
-        c_act_n = next((v for k, v in h_new.items() if "fazer com este an" in k), 16)
-
-        for r in range(r_new + 1, ws_new.max_row + 1):
-            mlb = str(ws_new.cell(r, c_mlb_n).value or "").strip().upper()
-            sku = str(ws_new.cell(r, c_sku_n).value or "").strip().upper()
-            rec = by_mlb.get(mlb) or by_sku.get(sku)
-            if rec:
-                pct, fin = rec
-                if pct not in (None, ""):
-                    set_merged_safe(ws_new, r, c_pct_n, pct)
-                    try:
-                        orig = Decimal(str(ws_new.cell(r, c_orig_n).value).replace(",", "."))
-                        pdec = Decimal(str(pct).replace(",", "."))
-                        set_merged_safe(ws_new, r, c_fin_n, float((orig * (Decimal("100") - pdec) / Decimal("100")).quantize(Decimal("0.01"))))
-                    except Exception:
-                        if fin is not None: set_merged_safe(ws_new, r, c_fin_n, fin)
-                set_merged_safe(ws_new, r, c_act_n, "Participar")
-            else:
-                set_merged_safe(ws_new, r, c_act_n, "Não participar")
-
-        out_buf = io.BytesIO()
-        wb_new.save(out_buf)
-        out_buf.seek(0)
-        return StreamingResponse(
-            out_buf,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": 'attachment; filename="promocao_atualizada.xlsx"'},
+        return JSONResponse(
+            status_code=400,
+            content={"status": "Erro", "total_produtos": 0, "detalhe": "TINY_API_TOKEN não configurado."},
         )
+
+    try:
+        resp = requests.post(
+            "https://api.tiny.com.br/api2/produtos.pesquisa.php",
+            data={"token": TINY_TOKEN, "formato": "json", "pesquisa": ""},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        retorno = payload.get("retorno", {})
+        status = retorno.get("status", "Erro")
+        produtos = retorno.get("produtos") or []
+
+        if str(status).upper() != "OK":
+            erros = retorno.get("erros") or []
+            detalhe = "; ".join(e.get("erro", str(e)) for e in erros) if erros else str(payload)
+            return JSONResponse(
+                content={
+                    "status": "Erro",
+                    "total_produtos": 0,
+                    "codigo_erro": retorno.get("codigo_erro"),
+                    "detalhe": detalhe,
+                }
+            )
+
+        return {"status": "OK", "total_produtos": len(produtos)}
+    except Exception as exc:
+        return JSONResponse(
+            content={"status": "Erro", "total_produtos": 0, "detalhe": str(exc)},
+        )
+
+
+def _norm_sku(val) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip().upper()
+    return re.sub(r"\s+", "", s)
+
+
+def _to_decimal(val) -> Optional[Decimal]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float, Decimal)):
+        return Decimal(str(val))
+    txt = str(val).strip().replace("R$", "").replace(" ", "")
+    if "," in txt and "." in txt:
+        txt = txt.replace(".", "").replace(",", ".")
+    elif "," in txt:
+        txt = txt.replace(",", ".")
+    try:
+        return Decimal(txt)
+    except Exception:
+        return None
+
+
+def _carregar_mapa_promocao(file_bytes: bytes) -> dict:
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=False)
+    ws = wb.active
+    headers = {}
+    for col in range(1, ws.max_column + 1):
+        h = str(ws.cell(1, col).value or "").strip().lower()
+        if h:
+            headers[h] = col
+
+    sku_col = next(
+        (idx for k, idx in headers.items() if any(t in k for t in ("sku", "mlb", "código", "codigo", "item_id", "anúncio", "anuncio"))),
+        1,
+    )
+    preco_col = next(
+        (idx for k, idx in headers.items() if any(t in k for t in ("preço", "preco", "promoc", "oferta", "deal", "valor"))),
+        None,
+    )
+
+    mapa = {}
+    for row in range(2, ws.max_row + 1):
+        sku = _norm_sku(ws.cell(row, sku_col).value)
+        if not sku:
+            continue
+        valores = {}
+        if preco_col:
+            valores["preco"] = ws.cell(row, preco_col).value
+        mapa[sku] = valores
+    return mapa
+
+
+@app.post("/api/promocao/sincronizar")
+async def sincronizar_promocao(
+    promocao_antiga: UploadFile = File(...),
+    nova_promocao: UploadFile = File(...),
+    x_app_password: Optional[str] = Header(default=None),
+):
+    check_auth(x_app_password)
+
+    antiga_bytes = await promocao_antiga.read()
+    nova_bytes = await nova_promocao.read()
+
+    mapa_antigo = _carregar_mapa_promocao(antiga_bytes)
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        tmp.write(nova_bytes)
+        tmp_path = tmp.name
+
+    try:
+        wb = openpyxl.load_workbook(tmp_path, data_only=False)
+        ws = wb.active
+        headers = {}
+        for col in range(1, ws.max_column + 1):
+            h = str(ws.cell(1, col).value or "").strip().lower()
+            if h:
+                headers[h] = col
+
+        sku_col = next(
+            (idx for k, idx in headers.items() if any(t in k for t in ("sku", "mlb", "código", "codigo", "item_id", "anúncio", "anuncio"))),
+            1,
+        )
+        preco_col = next(
+            (idx for k, idx in headers.items() if any(t in k for t in ("preço", "preco", "promoc", "oferta", "deal", "valor"))),
+            None,
+        )
+
+        if preco_col:
+            for row in range(2, ws.max_row + 1):
+                cell = ws.cell(row, preco_col)
+                if isinstance(cell, MergedCell):
+                    continue
+                sku = _norm_sku(ws.cell(row, sku_col).value)
+                if sku in mapa_antigo and mapa_antigo[sku].get("preco") is not None:
+                    dec = _to_decimal(mapa_antigo[sku]["preco"])
+                    cell.value = float(dec) if dec is not None else mapa_antigo[sku]["preco"]
+
+        out = io.BytesIO()
+        wb.save(out)
+        out.seek(0)
+        nome_saida = f"promocao_sincronizada_{nova_promocao.filename or 'nova.xlsx'}"
+        return StreamingResponse(
+            out,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{nome_saida}"'},
+        )
+    finally:
+        if os.path.exists(tmp_path):
+            shutil.rmtree(os.path.dirname(tmp_path), ignore_errors=True) if False else os.remove(tmp_path)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Comparador MA Comércio</title>
+<style>
+body{font-family:Segoe UI,Arial,sans-serif;max-width:780px;margin:32px auto;padding:0 16px;background:#f4f6f9;color:#1f2937}
+.box{background:#fff;padding:20px;border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:18px}
+input,button{padding:9px 12px;border-radius:6px;border:1px solid #cbd5e1;font-size:14px}
+button{background:#14532d;color:#fff;border:none;font-weight:600;cursor:pointer}
+button:hover{background:#166534}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+#statusTiny{font-weight:600;margin-left:8px}
+</style></head>
+<body>
+<h1>Comparador MA Comércio (Online)</h1>
+<div class="box">
+  <div class="row">
+    <label for="pwd">Senha do app:</label>
+    <input type="password" id="pwd" autocomplete="current-password">
+  </div>
+  <div class="row">
+    <button type="button" onclick="testarTiny()">Testar Conexão Tiny API</button>
+    <span id="statusTiny"></span>
+  </div>
+</div>
+<div class="box">
+  <h2>Atualizar Promoção Mercado Livre</h2>
+  <form id="formPromo" onsubmit="enviarPromo(event)">
+    <div class="row">
+      <label>Promoção antiga (.xlsx):</label>
+      <input type="file" name="promocao_antiga" accept=".xlsx" required>
+    </div>
+    <div class="row">
+      <label>Nova promoção (.xlsx):</label>
+      <input type="file" name="nova_promocao" accept=".xlsx" required>
+    </div>
+    <button type="submit">Gerar Nova Promoção Idêntica</button>
+  </form>
+</div>
+<script>
+async function testarTiny(){
+  const pwd = document.getElementById("pwd").value;
+  const el = document.getElementById("statusTiny");
+  el.textContent = "Testando...";
+  const r = await fetch("/api/tiny/ping", {headers: {"x-app-password": pwd}});
+  const data = await r.json();
+  el.textContent = data.status + (data.detalhe ? " - " + data.detalhe : " (Produtos: " + data.total_produtos + ")");
+}
+async function enviarPromo(ev){
+  ev.preventDefault();
+  const pwd = document.getElementById("pwd").value;
+  const fd = new FormData(ev.target);
+  const r = await fetch("/api/promocao/sincronizar", {
+    method: "POST",
+    headers: {"x-app-password": pwd},
+    body: fd
+  });
+  if(!r.ok){
+    alert("Erro ao processar: " + r.status);
+    return;
+  }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "promocao_sincronizada.xlsx";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+</script>
+</body></html>"""
