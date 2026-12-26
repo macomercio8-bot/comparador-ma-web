@@ -2386,3 +2386,5 @@ def home():
   </script>
 </body>
 </html>"""
+from tiny_sync import router as tiny_sync_router
+app.include_router(tiny_sync_router)
