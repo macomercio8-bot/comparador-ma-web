@@ -1,9 +1,22 @@
 """tiny_sync.py — atualização direta de estoque e custo no Tiny (API v3).
 
 Fluxo: você envia só o CSV do estoque físico (Produto, Quant, Custo).
-O app consulta o Tiny, mostra uma prévia e só grava depois de você confirmar.
+O app aplica as regras, consulta o Tiny, mostra uma prévia e só grava depois
+de você confirmar.
 
-Custo: é lançado como registro NOVO, com a data do dia (POST /produtos/{id}/custos).
+SKU: a comparação usa apenas os NÚMEROS do código. DS101010 e MV101010 são o
+mesmo produto (chave 101010). Primeiro tenta o SKU exato; se não achar, usa o
+número. Havendo mais de um cadastro com o mesmo número no Tiny, o item é
+bloqueado.
+
+Regras (lidas dos MESMOS JSON do Comparador, na pasta DATA_DIR):
+  • Estoque mínimo  → ERP recebe o maior valor entre o físico e o mínimo.
+  • Ignorar no ERP  → o SKU não é enviado, mesmo presente no estoque físico.
+  • Espelhado       → SKUs do grupo recebem o mesmo saldo (o maior do grupo).
+  • Kits            → estoque do kit NÃO é enviado (vem dos componentes);
+                      custo = soma (custo do componente × quantidade).
+
+Custo: lançado como registro NOVO, com a data do dia (POST /produtos/{id}/custos).
 O histórico anterior do Tiny é preservado — nada é sobrescrito.
 
 Ativação — estas duas linhas devem estar no FINAL do app.py:
@@ -20,14 +33,13 @@ import os
 import re
 import threading
 import time
-import unicodedata
 import uuid
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import requests
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, Response
 
 # --------------------------------------------------------------------------- #
 # Configuração
@@ -48,6 +60,11 @@ CAMPOS_POR_REGISTRO = 11
 # 0 Produto | 1 Descrição | 2 Grupo | 3 Quant | 4 U.Estoque | 5 Custo
 # 6 TotCusto | 7 Vl Contab | 8 Tot Contab | 9 Empresa | 10 CNPJ
 POS_PROD, POS_DESC, POS_QTY, POS_COST, POS_TOT = 0, 1, 3, 5, 6
+
+EXTRAS_FILE = os.path.join(DATA_DIR, "itens_extras_erp.json")
+IGNORED_FILE = os.path.join(DATA_DIR, "itens_ignorados_erp.json")
+SHARED_FILE = os.path.join(DATA_DIR, "itens_espelhados_erp.json")
+KITS_FILE = os.path.join(DATA_DIR, "kits_composicao_erp.json")
 
 router = APIRouter()
 
@@ -73,6 +90,108 @@ def _autenticado(request: Request) -> bool:
 def _exigir_login(request: Request) -> None:
     if not _autenticado(request):
         raise HTTPException(status_code=401, detail="Não autenticado. Faça login novamente.")
+
+
+# --------------------------------------------------------------------------- #
+# Normalização de SKU
+# --------------------------------------------------------------------------- #
+def _s(valor) -> str:
+    return str(valor or "").strip().upper()
+
+
+def _f(valor) -> Optional[float]:
+    s = str(valor).strip().replace(",", ".")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _nkey(valor: str) -> str:
+    """Chave alfanumérica (mantém a letra do prefixo)."""
+    return re.sub(r"[^A-Z0-9]", "", str(valor or "").upper())
+
+
+def _numkey(valor: str) -> str:
+    """Chave numérica: DS101010 e MV101010 valem a mesma coisa (101010)."""
+    digitos = re.sub(r"\D", "", str(valor or ""))
+    return digitos if digitos else _nkey(valor)
+
+
+# --------------------------------------------------------------------------- #
+# Regras (mesmos arquivos usados pelo Comparador)
+# --------------------------------------------------------------------------- #
+def _load_json(path: str, default):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:  # noqa: BLE001
+            pass
+    return default
+
+
+def _save_json(path: str, data) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def _regras():
+    extras_raw = _load_json(EXTRAS_FILE, {}) or {}
+    ignored_raw = _load_json(IGNORED_FILE, {}) or {}
+    shared_raw = _load_json(SHARED_FILE, []) or []
+    kits_raw = _load_json(KITS_FILE, {}) or {}
+
+    # Estoque mínimo: a chave do JSON pode vir só com o número ("800500"),
+    # então o SKU de verdade é o primeiro item do valor: ["DS800500", "70"].
+    extras: Dict[str, Tuple[str, float]] = {}
+    for k, v in extras_raw.items():
+        if isinstance(v, (list, tuple)) and v:
+            sku = _s(v[0]) or _s(k)
+            q = _f(v[1]) if len(v) > 1 else None
+        else:
+            sku, q = _s(k), _f(v)
+        if sku and q is not None and q > 0:
+            extras[_numkey(sku)] = (sku, q)
+
+    ignorados = set()
+    for k, v in ignored_raw.items():
+        sku = _s(v[0]) if isinstance(v, (list, tuple)) and v else _s(k)
+        if sku:
+            ignorados.add(_numkey(sku))
+
+    grupos: List[List[str]] = []
+    for g in shared_raw:
+        if isinstance(g, list):
+            membros = [_numkey(x) for x in g if str(x).strip()]
+            if len(membros) >= 2:
+                grupos.append(membros)
+
+    # Kits: chave e componentes pelo número (ignora prefixo DS/MV e espaços),
+    # o que também elimina os pares repetidos ("X-Y-40" e "X - Y - 40").
+    kits: Dict[str, dict] = {}
+    for k, comps in kits_raw.items():
+        if not isinstance(comps, list) or not comps:
+            continue
+        limpos = []
+        for c in comps:
+            if isinstance(c, dict):
+                cs = _numkey(c.get("sku", ""))
+                cq = _f(c.get("qty", 1))
+            else:
+                partes = str(c).split(":")
+                cs = _numkey(partes[0])
+                cq = _f(partes[1]) if len(partes) > 1 else 1
+            if cs:
+                limpos.append({"sku": cs, "qty": cq if cq else 1.0})
+        if limpos:
+            chave = _numkey(k)
+            if chave and chave not in kits:
+                kits[chave] = {"sku": _s(k), "comps": limpos}
+
+    return extras, ignorados, grupos, kits
 
 
 # --------------------------------------------------------------------------- #
@@ -214,16 +333,33 @@ def _paginar(path: str):
         time.sleep(API_DELAY)
 
 
-def _catalogo_por_sku() -> Dict[str, List[dict]]:
-    mapa: Dict[str, List[dict]] = {}
+def _catalogo_por_sku():
+    """Devolve (índice exato, índice por número, total de produtos no Tiny)."""
+    exato: Dict[str, List[dict]] = {}
+    numero: Dict[str, List[dict]] = {}
+    total = 0
     for produto in _paginar("/produtos"):
-        sku = str(produto.get("sku") or "").strip().upper()
+        total += 1
+        sku = str(produto.get("sku") or "").strip()
         if not sku:
             continue
-        mapa.setdefault(sku, []).append(
-            {"id": produto.get("id"), "nome": produto.get("descricao") or ""}
-        )
-    return mapa
+        item = {
+            "id": produto.get("id"),
+            "nome": produto.get("descricao") or "",
+            "sku": sku,
+            "tipo": produto.get("tipo") or "",
+        }
+        exato.setdefault(sku.upper(), []).append(item)
+        numero.setdefault(_numkey(sku), []).append(item)
+    return exato, numero, total
+
+
+def _buscar_sku(sku: str, exato: dict, numero: dict) -> List[dict]:
+    """Tenta o SKU exato; se não houver, procura pelo número (DS = MV)."""
+    achados = exato.get(sku.strip().upper())
+    if achados:
+        return achados
+    return numero.get(_numkey(sku)) or []
 
 
 def _saldo_por_produto() -> Dict[int, float]:
@@ -305,7 +441,7 @@ def ler_estoque_fisico(conteudo: bytes):
 
     linhas: List[dict] = []
     ocorrencias: List[dict] = []
-    vistos = set()
+    indice_por_numero: Dict[str, int] = {}
     i = 0
 
     while i < len(campos):
@@ -342,15 +478,22 @@ def ler_estoque_fisico(conteudo: bytes):
             i += 1
             continue
 
-        chave = sku.upper()
-        if chave in vistos:
+        chave = _numkey(sku)
+        if chave in indice_por_numero:
+            # Mesmo número com outro prefixo (DS/MV): soma as quantidades.
+            anterior = linhas[indice_por_numero[chave]]
+            anterior["qty"] += qty
             ocorrencias.append(
-                {"linha": i + 1, "sku": sku, "motivo": "SKU repetido no arquivo."}
+                {
+                    "linha": i + 1,
+                    "sku": sku,
+                    "motivo": f"Mesmo número de {anterior['sku']} — quantidades somadas.",
+                }
             )
             i += CAMPOS_POR_REGISTRO
             continue
-        vistos.add(chave)
 
+        indice_por_numero[chave] = len(linhas)
         linhas.append(
             {
                 "linha": i + 1,
@@ -368,6 +511,100 @@ def ler_estoque_fisico(conteudo: bytes):
 
 
 # --------------------------------------------------------------------------- #
+# Aplicação das regras
+# --------------------------------------------------------------------------- #
+def _preparar_linhas(linhas_arquivo, extras, ignorados, grupos, kits):
+    """Monta as linhas finais aplicando mínimo, ignorar, espelhado e kits."""
+    ocorrencias: List[dict] = []
+    custos_arquivo = {_numkey(l["sku"]): float(l["cost"]) for l in linhas_arquivo}
+
+    mapa: Dict[str, dict] = {}
+    for l in linhas_arquivo:
+        chave = _numkey(l["sku"])
+        mapa[chave] = {
+            "sku": l["sku"],
+            "name": l["name"],
+            "qty": float(l["qty"]),
+            "cost": float(l["cost"]),
+            "origem": "Arquivo",
+            "kind": "produto",
+        }
+
+    # 1) Ignorar no ERP
+    for chave in list(mapa.keys()):
+        if chave in ignorados:
+            ocorrencias.append(
+                {"linha": 0, "sku": mapa[chave]["sku"], "motivo": "Ignorado no ERP (regra)."}
+            )
+            mapa.pop(chave)
+
+    # 2) Estoque mínimo: ERP recebe o maior valor entre físico e mínimo
+    for chave, (sku_regra, minimo) in extras.items():
+        if chave in ignorados:
+            continue
+        atual = mapa.get(chave)
+        if atual is None:
+            mapa[chave] = {
+                "sku": sku_regra,
+                "name": "",
+                "qty": float(minimo),
+                "cost": custos_arquivo.get(chave),
+                "origem": "Mínimo",
+                "kind": "produto",
+            }
+        elif atual["qty"] < minimo:
+            atual["qty"] = float(minimo)
+            atual["origem"] = "Mínimo"
+
+    # 3) Espelhado: todos do grupo recebem o maior saldo do grupo
+    for grupo in grupos:
+        presentes = [c for c in grupo if c in mapa]
+        if not presentes:
+            continue
+        maior = max(mapa[c]["qty"] for c in presentes)
+        for c in presentes:
+            if mapa[c]["qty"] != maior:
+                mapa[c]["qty"] = maior
+                if mapa[c]["origem"] == "Arquivo":
+                    mapa[c]["origem"] = "Espelhado"
+
+    # 4) Kits: custo = soma (custo do componente x quantidade); estoque não é enviado
+    rows = [r for r in mapa.values() if _numkey(r["sku"]) not in kits]
+
+    for kit_chave, info in kits.items():
+        if kit_chave in ignorados:
+            continue
+        total = 0.0
+        faltando: List[str] = []
+        for comp in info["comps"]:
+            cs = comp["sku"]
+            cq = float(comp["qty"])
+            custo_comp = custos_arquivo.get(cs)
+            if custo_comp is None:
+                faltando.append(cs)
+            else:
+                total += custo_comp * cq
+
+        rows.append(
+            {
+                "sku": info["sku"],
+                "name": "",
+                "qty": None,
+                "cost": None if faltando else round(total, 4),
+                "origem": "Kit",
+                "kind": "kit",
+                "kit_error": (
+                    "Componente(s) sem custo no arquivo: " + ", ".join(faltando)
+                    if faltando
+                    else ""
+                ),
+            }
+        )
+
+    return rows, ocorrencias
+
+
+# --------------------------------------------------------------------------- #
 # Jobs em memória
 # --------------------------------------------------------------------------- #
 def _novo_job(nome_arquivo: str, linhas: List[dict], ocorrencias: List[dict]) -> str:
@@ -378,6 +615,7 @@ def _novo_job(nome_arquivo: str, linhas: List[dict], ocorrencias: List[dict]) ->
         "created": datetime.now().strftime("%d/%m/%Y %H:%M"),
         "state": "previewing",
         "message": "",
+        "catalog": 0,
         "progress": {"done": 0, "total": len(linhas)},
         "counts": {"total": len(linhas), "ok": 0, "blocked": 0, "error": 0, "applied": 0},
         "ocorrencias": ocorrencias,
@@ -407,29 +645,37 @@ def _montar_previa(job_id: str) -> None:
     if not job:
         return
     try:
-        catalogo = _catalogo_por_sku()
+        exato, numero, total_catalogo = _catalogo_por_sku()
         saldos = _saldo_por_produto()
     except Exception as exc:  # noqa: BLE001
         job["state"] = "error"
         job["message"] = f"Falha ao consultar o Tiny: {exc}"
         return
 
+    job["catalog"] = total_catalogo
+
     for indice, row in enumerate(job["rows"]):
         row["status"] = "ok"
         row["reason"] = ""
-        chave = row["sku"].strip().upper()
-        encontrados = catalogo.get(chave) or []
 
-        if not encontrados:
+        if row.get("kind") == "kit" and row.get("kit_error"):
+            row["status"] = "blocked"
+            row["reason"] = row["kit_error"]
+            job["progress"]["done"] = indice + 1
+            continue
+
+        achados = _buscar_sku(row["sku"], exato, numero)
+
+        if not achados:
             row["status"] = "blocked"
             row["reason"] = "SKU não encontrado no Tiny."
-        elif len(encontrados) > 1:
+        elif len(achados) > 1:
             row["status"] = "blocked"
-            row["reason"] = f"{len(encontrados)} cadastros com este SKU no Tiny — bloqueado."
+            row["reason"] = f"{len(achados)} cadastros com este número no Tiny — bloqueado."
         else:
-            produto_id = encontrados[0]["id"]
+            produto_id = achados[0]["id"]
             row["product_id"] = produto_id
-            row["tiny_name"] = encontrados[0]["nome"]
+            row["tiny_name"] = achados[0]["nome"]
             row["tiny_stock"] = saldos.get(produto_id)
             try:
                 registro, motivo = _custo_atual(produto_id)
@@ -441,6 +687,11 @@ def _montar_previa(job_id: str) -> None:
             else:
                 row["cost_id"] = registro.get("id")
                 row["tiny_cost"] = registro.get("precoCusto")
+                sku_tiny = _s(achados[0]["sku"])
+                if sku_tiny and sku_tiny != _s(row["sku"]):
+                    row["reason"] = f"Casado pelo número com {sku_tiny} no Tiny."
+                elif row.get("cost") is None:
+                    row["reason"] = "Sem custo no arquivo — só o estoque será enviado."
             time.sleep(API_DELAY)
 
         job["progress"]["done"] = indice + 1
@@ -464,51 +715,70 @@ def _aplicar(job_id: str) -> None:
             job["progress"]["done"] = indice + 1
             continue
         try:
-            qty = float(row["qty"])
-            custo = float(row["cost"])
+            eh_kit = row.get("kind") == "kit"
+            custo_arq = row.get("cost")
+            custo = float(custo_arq) if custo_arq is not None else None
             saldo_atual = row.get("tiny_stock")
             custo_atual = row.get("tiny_cost")
 
-            iguais = (
-                saldo_atual is not None
-                and custo_atual is not None
-                and abs(qty - float(saldo_atual)) < 0.005
-                and abs(custo - float(custo_atual)) < 0.005
+            if eh_kit:
+                qty = None
+                igual_estoque = True
+            else:
+                qty = float(row["qty"])
+                igual_estoque = (
+                    saldo_atual is not None and abs(qty - float(saldo_atual)) < 0.005
+                )
+
+            atualizar_custo = custo is not None
+            igual_custo = (not atualizar_custo) or (
+                custo_atual is not None and abs(custo - float(custo_atual)) < 0.005
             )
-            if iguais:
+
+            if igual_estoque and igual_custo:
                 row["applied"] = True
                 row["apply_message"] = "Já estava igual no Tiny — nada enviado."
                 job["progress"]["done"] = indice + 1
                 continue
 
-            _tiny(
-                "POST",
-                f"/estoque/{row['product_id']}",
-                body={
-                    "tipo": "B",
-                    "quantidade": qty,
-                    "precoUnitario": custo,
-                    "observacoes": f"Estoque fisico {job['filename']} ({job['created']})",
-                },
-            )
-            row["stock_done"] = True
+            if not eh_kit and not igual_estoque:
+                preco_mov = custo
+                if preco_mov is None:
+                    preco_mov = float(custo_atual) if custo_atual is not None else 0.0
+                _tiny(
+                    "POST",
+                    f"/estoque/{row['product_id']}",
+                    body={
+                        "tipo": "B",
+                        "quantidade": qty,
+                        "precoUnitario": preco_mov,
+                        "observacoes": f"Estoque fisico {job['filename']} ({job['created']})",
+                    },
+                )
+                row["stock_done"] = True
 
-            # Custo: lança um registro NOVO com a data de hoje (preserva o histórico).
-            _tiny(
-                "POST",
-                f"/produtos/{row['product_id']}/custos",
-                body=[
-                    {
-                        "precoCusto": custo,
-                        "custoMedio": custo,
-                        "data": hoje,
-                    }
-                ],
-            )
-            row["cost_done"] = True
+            if atualizar_custo and not igual_custo:
+                # Custo: lança um registro NOVO com a data de hoje (preserva o histórico).
+                _tiny(
+                    "POST",
+                    f"/produtos/{row['product_id']}/custos",
+                    body=[
+                        {
+                            "precoCusto": custo,
+                            "custoMedio": custo,
+                            "data": hoje,
+                        }
+                    ],
+                )
+                row["cost_done"] = True
 
             row["applied"] = True
-            row["apply_message"] = "Estoque e custo atualizados."
+            if eh_kit:
+                row["apply_message"] = "Custo do kit atualizado."
+            elif not atualizar_custo:
+                row["apply_message"] = "Estoque atualizado (sem custo no arquivo)."
+            else:
+                row["apply_message"] = "Estoque e custo atualizados."
         except Exception as exc:  # noqa: BLE001
             row["status"] = "error"
             row["apply_message"] = str(exc)[:200]
@@ -557,9 +827,19 @@ async def tiny_sync_preview(request: Request, fisico_csv: UploadFile = File(...)
             ),
         )
 
-    job_id = _novo_job(fisico_csv.filename or "estoque.csv", linhas, ocorrencias)
+    extras, ignorados, grupos, kits = _regras()
+    rows, ocorrencias_regras = _preparar_linhas(linhas, extras, ignorados, grupos, kits)
+
+    job_id = _novo_job(
+        fisico_csv.filename or "estoque.csv", rows, ocorrencias + ocorrencias_regras
+    )
     threading.Thread(target=_montar_previa, args=(job_id,), daemon=True).start()
-    return {"ok": True, "job_id": job_id, "total": len(linhas), "ocorrencias": len(ocorrencias)}
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "total": len(rows),
+        "ocorrencias": len(ocorrencias) + len(ocorrencias_regras),
+    }
 
 
 @router.get("/api/tiny/sync/status/{job_id}")
@@ -571,6 +851,7 @@ def tiny_sync_status(job_id: str, request: Request):
     return {
         "state": job["state"],
         "message": job["message"],
+        "catalog": job.get("catalog", 0),
         "progress": job["progress"],
         "counts": job["counts"],
         "created": job["created"],
@@ -605,6 +886,279 @@ def tiny_sync_confirm(job_id: str, request: Request):
     return {"ok": True}
 
 
+# ---- Regras ---------------------------------------------------------------- #
+@router.get("/api/tiny/rules")
+def tiny_rules(request: Request):
+    _exigir_login(request)
+    return {
+        "extras": _load_json(EXTRAS_FILE, {}),
+        "ignored": _load_json(IGNORED_FILE, {}),
+        "shared": _load_json(SHARED_FILE, []),
+        "kits": _load_json(KITS_FILE, {}),
+    }
+
+
+@router.get("/api/tiny/rules/export/{tipo}")
+def tiny_export_rules(tipo: str, request: Request):
+    """Devolve o JSON de uma regra, para baixar uma cópia atualizada."""
+    _exigir_login(request)
+    mapa = {
+        "extras": (EXTRAS_FILE, {}, "itens_extras_erp.json"),
+        "ignored": (IGNORED_FILE, {}, "itens_ignorados_erp.json"),
+        "shared": (SHARED_FILE, [], "itens_espelhados_erp.json"),
+        "kits": (KITS_FILE, {}, "kits_composicao_erp.json"),
+    }
+    chave = tipo.strip().lower()
+    if chave not in mapa:
+        raise HTTPException(400, "Tipo de regra desconhecido.")
+    caminho, padrao, nome = mapa[chave]
+    dados = _load_json(caminho, padrao)
+    corpo = json.dumps(dados, ensure_ascii=False, indent=2)
+    return Response(
+        content=corpo,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{nome}"'},
+    )
+
+
+@router.post("/api/tiny/rules/extras")
+def tiny_add_extra(request: Request, payload: dict):
+    _exigir_login(request)
+    sku = _s(payload.get("sku"))
+    qty = _f(payload.get("qty"))
+    if not sku or qty is None or qty <= 0:
+        raise HTTPException(400, "Informe SKU e mínimo maior que zero.")
+    d = _load_json(EXTRAS_FILE, {}) or {}
+    d[sku] = [sku, str(qty)]
+    _save_json(EXTRAS_FILE, d)
+    return {"ok": True}
+
+
+@router.delete("/api/tiny/rules/extras/{key}")
+def tiny_del_extra(key: str, request: Request):
+    _exigir_login(request)
+    d = _load_json(EXTRAS_FILE, {}) or {}
+    d.pop(_s(key), None)
+    _save_json(EXTRAS_FILE, d)
+    return {"ok": True}
+
+
+@router.post("/api/tiny/rules/ignored")
+def tiny_add_ignored(request: Request, payload: dict):
+    _exigir_login(request)
+    sku = _s(payload.get("sku"))
+    obs = str(payload.get("obs", "")).strip()
+    if not sku:
+        raise HTTPException(400, "Informe o SKU.")
+    d = _load_json(IGNORED_FILE, {}) or {}
+    d[sku] = [sku, obs]
+    _save_json(IGNORED_FILE, d)
+    return {"ok": True}
+
+
+@router.delete("/api/tiny/rules/ignored/{key}")
+def tiny_del_ignored(key: str, request: Request):
+    _exigir_login(request)
+    d = _load_json(IGNORED_FILE, {}) or {}
+    d.pop(_s(key), None)
+    _save_json(IGNORED_FILE, d)
+    return {"ok": True}
+
+
+@router.post("/api/tiny/rules/shared")
+def tiny_add_shared(request: Request, payload: dict):
+    _exigir_login(request)
+    skus = [_s(s) for s in (payload.get("skus") or []) if str(s).strip()]
+    if len(skus) < 2:
+        raise HTTPException(400, "Informe pelo menos 2 SKUs.")
+    d = _load_json(SHARED_FILE, []) or []
+    d.append(skus)
+    _save_json(SHARED_FILE, d)
+    return {"ok": True}
+
+
+@router.delete("/api/tiny/rules/shared/{idx}")
+def tiny_del_shared(idx: int, request: Request):
+    _exigir_login(request)
+    d = _load_json(SHARED_FILE, []) or []
+    if 0 <= idx < len(d):
+        d.pop(idx)
+    _save_json(SHARED_FILE, d)
+    return {"ok": True}
+
+
+@router.post("/api/tiny/rules/kits")
+def tiny_add_kit(request: Request, payload: dict):
+    _exigir_login(request)
+    sku = _s(payload.get("sku"))
+    comps = payload.get("components") or []
+    if not sku or not comps:
+        raise HTTPException(400, "Informe o SKU do kit e os componentes.")
+    limpos = []
+    for c in comps:
+        cs = _s(c.get("sku", ""))
+        if not cs:
+            continue
+        cq = _f(c.get("qty", 1))
+        limpos.append({"sku": cs, "qty": cq if cq else 1.0})
+    if not limpos:
+        raise HTTPException(400, "Nenhum componente válido informado.")
+    d = _load_json(KITS_FILE, {}) or {}
+    d[sku] = limpos
+    _save_json(KITS_FILE, d)
+    return {"ok": True}
+
+
+@router.delete("/api/tiny/rules/kits/{sku}")
+def tiny_del_kit(sku: str, request: Request):
+    _exigir_login(request)
+    d = _load_json(KITS_FILE, {}) or {}
+    d.pop(_s(sku), None)
+    _save_json(KITS_FILE, d)
+    return {"ok": True}
+
+
+@router.post("/api/tiny/rules/import")
+async def tiny_import_rules(
+    request: Request,
+    tipo: str = Form(...),
+    substituir: str = Form("0"),
+    arquivo: UploadFile = File(...),
+):
+    """Importa um JSON de regras do computador (extras/ignored/shared/kits)."""
+    _exigir_login(request)
+    bruto = await arquivo.read()
+    if not bruto:
+        raise HTTPException(400, "Arquivo vazio.")
+
+    try:
+        dados = json.loads(bruto.decode("utf-8-sig"))
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "O arquivo não é um JSON válido.")
+
+    tipo = tipo.strip().lower()
+    limpar = str(substituir) in ("1", "true", "sim", "on")
+    mensagem = ""
+
+    if tipo == "extras":
+        novos: Dict[str, list] = {}
+        if isinstance(dados, dict):
+            for k, v in dados.items():
+                linha = list(v) if isinstance(v, (list, tuple)) else [k, v]
+                sku = _s(linha[0]) if linha else _s(k)
+                q = _f(linha[1]) if len(linha) > 1 else None
+                if sku and q is not None and q > 0:
+                    # chave = SKU completo (o arquivo antigo usava só o número)
+                    novos[sku] = [sku, str(q)]
+        atual = {} if limpar else (_load_json(EXTRAS_FILE, {}) or {})
+        atual.update(novos)
+        _save_json(EXTRAS_FILE, atual)
+        mensagem = f"Estoque mínimo: {len(novos)} importados ({len(atual)} no total)."
+
+    elif tipo == "ignored":
+        novos = {}
+        if isinstance(dados, dict):
+            for k, v in dados.items():
+                if isinstance(v, (list, tuple)):
+                    sku = _s(v[0]) if v else _s(k)
+                    obs = str(v[1]) if len(v) > 1 else ""
+                else:
+                    sku, obs = _s(k), str(v or "")
+                if sku:
+                    novos[sku] = [sku, obs]
+        elif isinstance(dados, list):
+            for item in dados:
+                sku = _s(item)
+                if sku:
+                    novos[sku] = [sku, ""]
+        atual = {} if limpar else (_load_json(IGNORED_FILE, {}) or {})
+        atual.update(novos)
+        _save_json(IGNORED_FILE, atual)
+        mensagem = f"Ignorar no ERP: {len(novos)} importados ({len(atual)} no total)."
+
+    elif tipo == "shared":
+        grupos = dados if isinstance(dados, list) else []
+        novos_grupos: List[List[str]] = []
+        for g in grupos:
+            if isinstance(g, str):
+                membros = [_s(x) for x in re.split(r"[,;=\s]+", g) if x.strip()]
+            elif isinstance(g, (list, tuple)):
+                membros = [_s(x) for x in g if str(x).strip()]
+            else:
+                continue
+            if len(membros) >= 2:
+                novos_grupos.append(membros)
+        atual = [] if limpar else (_load_json(SHARED_FILE, []) or [])
+        existentes = {frozenset(_numkey(x) for x in g) for g in atual if isinstance(g, list)}
+        adicionados = 0
+        for g in novos_grupos:
+            chave = frozenset(_numkey(x) for x in g)
+            if chave not in existentes:
+                atual.append(g)
+                existentes.add(chave)
+                adicionados += 1
+        _save_json(SHARED_FILE, atual)
+        mensagem = f"Espelhado: {adicionados} grupos importados ({len(atual)} no total)."
+
+    elif tipo == "kits":
+        novos_kits: Dict[str, list] = {}
+        if isinstance(dados, dict):
+            for k, comps in dados.items():
+                if not isinstance(comps, (list, tuple)):
+                    continue
+                limpos = []
+                if comps and isinstance(comps[0], dict):
+                    for c in comps:
+                        cs = _s(c.get("sku", ""))
+                        if not cs:
+                            continue
+                        cq = _f(c.get("qty", 1))
+                        limpos.append({"sku": cs, "qty": cq if cq else 1.0})
+                else:
+                    for c in comps:
+                        partes = str(c).split(":")
+                        cs = _s(partes[0])
+                        if not cs:
+                            continue
+                        cq = _f(partes[1]) if len(partes) > 1 else 1
+                        limpos.append({"sku": cs, "qty": cq if cq else 1.0})
+                if limpos:
+                    novos_kits[_s(k)] = limpos
+        atual = {} if limpar else (_load_json(KITS_FILE, {}) or {})
+        atual.update(novos_kits)
+        _save_json(KITS_FILE, atual)
+        mensagem = f"Kits: {len(novos_kits)} importados ({len(atual)} no total)."
+
+    else:
+        raise HTTPException(400, "Tipo de regra desconhecido.")
+
+    return {"ok": True, "message": mensagem, "tipo": tipo}
+
+
+@router.get("/api/tiny/check")
+def tiny_check(request: Request, sku: str = ""):
+    """Consulta um SKU direto no Tiny (para diagnóstico)."""
+    _exigir_login(request)
+    if not sku.strip():
+        raise HTTPException(400, "Informe o SKU.")
+    dados = _tiny("GET", "/produtos", params={"codigo": sku.strip(), "limit": 10})
+    itens = dados.get("itens") or []
+    return {
+        "consulta": sku.strip(),
+        "encontrados": len(itens),
+        "itens": [
+            {
+                "id": i.get("id"),
+                "sku": i.get("sku"),
+                "descricao": i.get("descricao"),
+                "situacao": i.get("situacao"),
+                "tipo": i.get("tipo"),
+            }
+            for i in itens
+        ],
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Página
 # --------------------------------------------------------------------------- #
@@ -625,11 +1179,15 @@ body { font-family: 'Segoe UI', Arial, sans-serif; background: #f3f4f6; margin: 
   cursor: pointer; font-weight: 600; font-size: 13px; text-decoration: none; display: inline-block; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 .btn-green { background: #155e35; }
+.btn-sm { padding: 5px 10px; font-size: 12px; }
 .card { background: #fff; padding: 18px 20px; border-radius: 10px; margin-bottom: 14px;
   box-shadow: 0 1px 3px rgba(0,0,0,.06); }
 .card h2 { margin: 0 0 12px; color: #17325c; font-size: 15px; }
+.card h3 { margin: 16px 0 8px; color: #17325c; font-size: 14px; }
 .hint { font-size: 13px; color: #4b5563; }
 .status { font-size: 13px; font-weight: 600; color: #155e35; }
+.row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+.row input, .row select { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
 th, td { border-bottom: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; }
 th { background: #f8fafc; font-weight: 600; }
@@ -638,9 +1196,16 @@ td.num, th.num { text-align: right; }
 .t-ok { background: #dcfce7; color: #166534; }
 .t-blocked { background: #fef3c7; color: #92400e; }
 .t-error { background: #fee2e2; color: #991b1b; }
+.t-min { background: #e0e7ff; color: #3730a3; }
 .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 12px 0; }
 .mini { background: #f8fafc; border-radius: 8px; padding: 12px; font-size: 12px; color: #4b5563; }
 .mini b { display: block; font-size: 20px; color: #17325c; }
+.tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+.tab { background: #e5e7eb; color: #374151; border: none; padding: 10px 18px; border-radius: 8px;
+  cursor: pointer; font-weight: 600; font-size: 13px; }
+.tab.active { background: #17325c; color: #fff; }
+.panel { display: none; }
+.panel.active { display: block; }
 </style>
 </head>
 <body>
@@ -650,28 +1215,126 @@ td.num, th.num { text-align: right; }
     <a class="btn" href="/">Comparador</a>
   </div>
 
-  <div class="card">
-    <h2>1. Enviar o estoque físico</h2>
-    <p class="hint">Envie apenas o arquivo do estoque físico. O app lê Produto (SKU), Quant e Custo,
-    consulta o Tiny e mostra uma prévia. Nada é gravado no Tiny antes de você confirmar.</p>
-    <input type="file" id="file" accept=".csv,.txt">
-    <button class="btn" id="btnSend" onclick="enviar()">Analisar arquivo</button>
-    <div class="status" id="status" style="margin-top:10px"></div>
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('envio', this)">Enviar e Atualizar</button>
+    <button class="tab" onclick="showTab('regras', this)">Regras (Mínimo / Ignorar / Espelhado / Kits)</button>
+    <button class="tab" onclick="showTab('diag', this)">Conferir SKU</button>
   </div>
 
-  <div class="card" id="previewCard" style="display:none">
-    <h2>2. Prévia antes de gravar</h2>
-    <div class="cards" id="cards"></div>
-    <button class="btn btn-green" id="btnApply" onclick="confirmar()" disabled>Confirmar atualização no Tiny</button>
-    <div class="hint" id="ocorrencias" style="margin-top:10px"></div>
-    <table>
-      <thead><tr>
-        <th>SKU</th><th>Produto</th><th class="num">Qtd arquivo</th><th class="num">Saldo Tiny</th>
-        <th class="num">Custo arquivo</th><th class="num">Custo Tiny</th><th>Situação</th><th>Observação</th>
-      </tr></thead>
-      <tbody id="rows"></tbody>
-    </table>
-    <div class="hint" id="more" style="margin-top:8px"></div>
+  <div class="panel active" id="tab-envio">
+    <div class="card">
+      <h2>1. Enviar o estoque físico</h2>
+      <p class="hint">Envie apenas o arquivo do estoque físico. O app aplica as regras cadastradas,
+      consulta o Tiny e mostra uma prévia. Nada é gravado no Tiny antes de você confirmar.
+      A comparação usa apenas os números do código (DS101010 e MV101010 são o mesmo produto).</p>
+      <input type="file" id="file" accept=".csv,.txt">
+      <button class="btn" id="btnSend" onclick="enviar()">Analisar arquivo</button>
+      <div class="status" id="status" style="margin-top:10px"></div>
+      <div class="hint" id="catalogo" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card" id="previewCard" style="display:none">
+      <h2>2. Prévia antes de gravar</h2>
+      <div class="cards" id="cards"></div>
+      <button class="btn btn-green" id="btnApply" onclick="confirmar()" disabled>Confirmar atualização no Tiny</button>
+      <div class="hint" id="ocorrencias" style="margin-top:10px"></div>
+      <table>
+        <thead><tr>
+          <th>SKU</th><th>Produto</th><th>Origem</th><th class="num">Qtd a enviar</th>
+          <th class="num">Saldo Tiny</th><th class="num">Custo a enviar</th><th class="num">Custo Tiny</th>
+          <th>Situação</th><th>Observação</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="hint" id="more" style="margin-top:8px"></div>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-regras">
+    <div class="card">
+      <h3>Importar regras do computador</h3>
+      <p class="hint">Importe os .json que você já usava no Comparador local. Escolha o tipo,
+      selecione o arquivo e clique em Importar. Marque "Substituir tudo" só se quiser apagar
+      as regras atuais.</p>
+      <div class="row">
+        <select id="imp-tipo">
+          <option value="extras">Estoque mínimo</option>
+          <option value="ignored">Ignorar no ERP</option>
+          <option value="shared">Espelhado</option>
+          <option value="kits">Kits</option>
+        </select>
+        <input type="file" id="imp-file" accept=".json">
+        <label class="hint"><input type="checkbox" id="imp-subst"> Substituir tudo</label>
+        <button class="btn btn-sm" onclick="importar()">Importar</button>
+      </div>
+      <div class="hint" id="imp-out"></div>
+    </div>
+
+    <div class="card">
+      <h3>Baixar cópia atualizada (para a sua máquina)</h3>
+      <p class="hint">Depois de qualquer alteração (incluir ou remover), clique no botão da regra
+      que mudou. O arquivo .json é salvo no seu computador com o nome original — guarde essa
+      cópia como backup; ela é a sua versão oficial.</p>
+      <div class="row">
+        <button class="btn btn-sm" onclick="baixar('extras')">Baixar Estoque mínimo</button>
+        <button class="btn btn-sm" onclick="baixar('ignored')">Baixar Ignorar no ERP</button>
+        <button class="btn btn-sm" onclick="baixar('shared')">Baixar Espelhado</button>
+        <button class="btn btn-sm" onclick="baixar('kits')">Baixar Kits</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Estoque mínimo fixo (ERP)</h3>
+      <p class="hint">O ERP recebe o maior valor entre o físico e o mínimo. Sem estoque físico → mínimo.</p>
+      <div class="row">
+        <input id="min-sku" placeholder="SKU" style="width:180px">
+        <input id="min-qty" placeholder="Mínimo" style="width:110px">
+        <button class="btn btn-sm" onclick="addExtra()">+ Adicionar</button>
+      </div>
+      <table><thead><tr><th>SKU</th><th class="num">Mínimo</th><th></th></tr></thead>
+      <tbody id="tb-extras"></tbody></table>
+
+      <h3>Ignorar no ERP</h3>
+      <p class="hint">Esses SKUs não são enviados ao Tiny, mesmo presentes no estoque físico.</p>
+      <div class="row">
+        <input id="ign-sku" placeholder="SKU" style="width:180px">
+        <input id="ign-obs" placeholder="Obs (opcional)" style="width:220px">
+        <button class="btn btn-sm" onclick="addIgnored()">+ Adicionar</button>
+      </div>
+      <table><thead><tr><th>SKU</th><th>Obs</th><th></th></tr></thead>
+      <tbody id="tb-ignored"></tbody></table>
+
+      <h3>Estoque espelhado (mesmo saldo)</h3>
+      <p class="hint">Todos os SKUs do grupo recebem o maior saldo do grupo. Separe por vírgula.</p>
+      <div class="row">
+        <input id="esp-skus" placeholder="DS101010, DS101011, DS101012" style="width:360px">
+        <button class="btn btn-sm" onclick="addShared()">+ Adicionar</button>
+      </div>
+      <table><thead><tr><th>Grupo</th><th></th></tr></thead>
+      <tbody id="tb-shared"></tbody></table>
+
+      <h3>Kits / Custos personalizados</h3>
+      <p class="hint">Custo do kit = soma (custo do componente × quantidade). O estoque do kit não é enviado.</p>
+      <div class="row">
+        <input id="kit-sku" placeholder="SKU do Kit (ex: DS510004 - DS800067 - 40)" style="width:330px">
+        <input id="kit-comps" placeholder="Componentes (ex: DS510004:1, DS800067:40)" style="width:330px">
+        <button class="btn btn-sm" onclick="addKit()">+ Salvar Kit</button>
+      </div>
+      <table><thead><tr><th>SKU do Kit</th><th>Composição</th><th></th></tr></thead>
+      <tbody id="tb-kits"></tbody></table>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-diag">
+    <div class="card">
+      <h2>Conferir SKU no Tiny</h2>
+      <p class="hint">Consulta o código direto na API do Tiny e mostra o que encontrou.</p>
+      <div class="row">
+        <input id="chk-sku" placeholder="Ex: DS000001" style="width:220px">
+        <button class="btn btn-sm" onclick="conferir()">Conferir</button>
+      </div>
+      <div id="chk-out" class="hint"></div>
+    </div>
   </div>
 </div>
 
@@ -686,6 +1349,18 @@ function esc(v) {
 function fmt(v) {
   if (v === null || v === undefined || v === '') return '—';
   return String(v).replace('.', ',');
+}
+
+function showTab(id, btn) {
+  document.querySelectorAll('.panel').forEach(function (p) { p.classList.remove('active'); });
+  document.querySelectorAll('.tab').forEach(function (t) { t.classList.remove('active'); });
+  document.getElementById('tab-' + id).classList.add('active');
+  btn.classList.add('active');
+  if (id === 'regras') loadRules();
+}
+
+function baixar(tipo) {
+  window.location = '/api/tiny/rules/export/' + tipo;
 }
 
 async function enviar() {
@@ -716,8 +1391,13 @@ async function poll() {
   const j = await r.json();
   const st = document.getElementById('status');
 
+  if (j.catalog) {
+    document.getElementById('catalogo').textContent =
+      'Produtos lidos do Tiny: ' + j.catalog;
+  }
+
   if (j.state === 'previewing') {
-    st.textContent = 'Consultando o Tiny: ' + j.progress.done + ' de ' + j.progress.total + ' SKUs...';
+    st.textContent = 'Consultando o Tiny: ' + j.progress.done + ' de ' + j.progress.total + ' itens...';
     setTimeout(poll, 1200);
     return;
   }
@@ -740,7 +1420,7 @@ async function poll() {
 
 function exibirResumo(c) {
   document.getElementById('cards').innerHTML =
-    '<div class="mini"><b>' + c.total + '</b>linhas no arquivo</div>' +
+    '<div class="mini"><b>' + c.total + '</b>itens na análise</div>' +
     '<div class="mini"><b>' + c.ok + '</b>prontos para atualizar</div>' +
     '<div class="mini"><b>' + c.blocked + '</b>bloqueados</div>' +
     '<div class="mini"><b>' + (c.applied || 0) + '</b>gravados no Tiny</div>';
@@ -755,11 +1435,13 @@ async function carregarLinhas() {
     const cls = x.status === 'ok' ? 't-ok' : (x.status === 'blocked' ? 't-blocked' : 't-error');
     const rot = x.status === 'ok' ? (x.applied ? 'Gravado' : 'Pronto')
               : (x.status === 'blocked' ? 'Bloqueado' : 'Erro');
+    const origem = x.origem || 'Arquivo';
     const obs = x.apply_message || x.reason || '';
     return '<tr>' +
       '<td>' + esc(x.sku) + '</td>' +
       '<td>' + esc(x.tiny_name || x.name || '') + '</td>' +
-      '<td class="num">' + fmt(x.qty) + '</td>' +
+      '<td><span class="tag t-min">' + esc(origem) + '</span></td>' +
+      '<td class="num">' + (x.kind === 'kit' ? '—' : fmt(x.qty)) + '</td>' +
       '<td class="num">' + fmt(x.tiny_stock) + '</td>' +
       '<td class="num">' + fmt(x.cost) + '</td>' +
       '<td class="num">' + fmt(x.tiny_cost) + '</td>' +
@@ -775,13 +1457,13 @@ async function carregarLinhas() {
   const oc = (d.ocorrencias || []);
   document.getElementById('ocorrencias').textContent = oc.length
     ? 'Linhas ignoradas na leitura: ' + oc.map(function (o) {
-        return o.linha + ' (' + o.sku + ': ' + o.motivo + ')';
+        return (o.linha ? o.linha + ' ' : '') + '(' + o.sku + ': ' + o.motivo + ')';
       }).join(' | ')
     : '';
 }
 
 async function confirmar() {
-  if (!confirm('Confirma gravar as alterações no Tiny? O estoque será substituído pelo saldo do arquivo (balanço) e um novo registro de custo com a data de hoje será lançado.')) return;
+  if (!confirm('Confirma gravar as alterações no Tiny? O estoque será substituído pelo saldo calculado (balanço) e um novo registro de custo com a data de hoje será lançado.')) return;
   document.getElementById('btnApply').disabled = true;
   const r = await fetch('/api/tiny/sync/confirm/' + jobId, { method: 'POST' });
   if (!r.ok) {
@@ -791,6 +1473,159 @@ async function confirmar() {
     return;
   }
   poll();
+}
+
+async function loadRules() {
+  const r = await fetch('/api/tiny/rules');
+  if (!r.ok) return;
+  const d = await r.json();
+  document.getElementById('tb-extras').innerHTML =
+    Object.entries(d.extras || {}).map(function (kv) {
+      const k = kv[0], v = kv[1];
+      return '<tr><td>' + esc(v[0]) + '</td><td class="num">' + esc(v[1]) + '</td>' +
+        '<td><button class="btn btn-sm" onclick="delRule(\'extras\',\'' + esc(k) + '\')">X</button></td></tr>';
+    }).join('');
+  document.getElementById('tb-ignored').innerHTML =
+    Object.entries(d.ignored || {}).map(function (kv) {
+      const k = kv[0], v = kv[1];
+      return '<tr><td>' + esc(v[0]) + '</td><td>' + esc(v[1] || '') + '</td>' +
+        '<td><button class="btn btn-sm" onclick="delRule(\'ignored\',\'' + esc(k) + '\')">X</button></td></tr>';
+    }).join('');
+  document.getElementById('tb-shared').innerHTML =
+    (d.shared || []).map(function (g, i) {
+      return '<tr><td>' + esc(g.join(' = ')) + '</td>' +
+        '<td><button class="btn btn-sm" onclick="delRule(\'shared\',' + i + ')">X</button></td></tr>';
+    }).join('');
+  document.getElementById('tb-kits').innerHTML =
+    Object.entries(d.kits || {}).map(function (kv) {
+      const k = kv[0], comps = kv[1];
+      const txt = comps.map(function (c) { return c.qty + 'x ' + c.sku; }).join(' + ');
+      return '<tr><td>' + esc(k) + '</td><td>' + esc(txt) + '</td>' +
+        '<td><button class="btn btn-sm" onclick="delRule(\'kits\',\'' + encodeURIComponent(k) + '\')">X</button></td></tr>';
+    }).join('');
+}
+
+async function importar() {
+  const tipo = document.getElementById('imp-tipo').value;
+  const f = document.getElementById('imp-file').files[0];
+  const out = document.getElementById('imp-out');
+  if (!f) { alert('Selecione o arquivo .json.'); return; }
+  const fd = new FormData();
+  fd.append('tipo', tipo);
+  fd.append('substituir', document.getElementById('imp-subst').checked ? '1' : '0');
+  fd.append('arquivo', f);
+  out.textContent = 'Importando...';
+  const r = await fetch('/api/tiny/rules/import', { method: 'POST', body: fd });
+  if (!r.ok) {
+    const d = await r.json().catch(function () { return {}; });
+    out.textContent = 'Erro: ' + (d.detail || 'falha ao importar.');
+    return;
+  }
+  const d = await r.json();
+  out.textContent = d.message || 'Importado.';
+  loadRules();
+}
+
+async function addExtra() {
+  const sku = document.getElementById('min-sku').value.trim();
+  const qty = document.getElementById('min-qty').value.trim();
+  if (!sku || !qty) return;
+  const r = await fetch('/api/tiny/rules/extras', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({sku: sku, qty: qty})
+  });
+  if (r.ok) {
+    document.getElementById('min-sku').value = '';
+    document.getElementById('min-qty').value = '';
+    loadRules();
+  } else {
+    const d = await r.json().catch(function () { return {}; });
+    alert('Erro: ' + (d.detail || 'não foi possível salvar.'));
+  }
+}
+
+async function addIgnored() {
+  const sku = document.getElementById('ign-sku').value.trim();
+  const obs = document.getElementById('ign-obs').value.trim();
+  if (!sku) return;
+  const r = await fetch('/api/tiny/rules/ignored', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({sku: sku, obs: obs})
+  });
+  if (r.ok) {
+    document.getElementById('ign-sku').value = '';
+    document.getElementById('ign-obs').value = '';
+    loadRules();
+  }
+}
+
+async function addShared() {
+  const raw = document.getElementById('esp-skus').value.trim();
+  const skus = raw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+  if (skus.length < 2) { return alert('Informe pelo menos 2 SKUs separados por vírgula.'); }
+  const r = await fetch('/api/tiny/rules/shared', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({skus: skus})
+  });
+  if (r.ok) {
+    document.getElementById('esp-skus').value = '';
+    loadRules();
+  } else {
+    alert('Erro ao salvar grupo espelhado.');
+  }
+}
+
+async function addKit() {
+  const sku = document.getElementById('kit-sku').value.trim().toUpperCase();
+  const raw = document.getElementById('kit-comps').value.trim();
+  const components = raw.split(',').map(function (p) {
+    const parts = p.split(':');
+    const s = (parts[0] || '').trim();
+    const q = (parts[1] || '1').trim().replace(',', '.');
+    return s ? { sku: s.toUpperCase(), qty: parseFloat(q || '1') } : null;
+  }).filter(Boolean);
+  if (!sku || !components.length) {
+    return alert('Preencha SKU e componentes no formato SKU:QTD.');
+  }
+  const r = await fetch('/api/tiny/rules/kits', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({sku: sku, components: components})
+  });
+  if (r.ok) {
+    document.getElementById('kit-sku').value = '';
+    document.getElementById('kit-comps').value = '';
+    loadRules();
+  } else {
+    const d = await r.json().catch(function () { return {}; });
+    alert('Erro: ' + (d.detail || 'não foi possível salvar o kit.'));
+  }
+}
+
+async function delRule(tipo, chave) {
+  await fetch('/api/tiny/rules/' + tipo + '/' + chave, { method: 'DELETE' });
+  loadRules();
+}
+
+async function conferir() {
+  const sku = document.getElementById('chk-sku').value.trim();
+  if (!sku) return;
+  const out = document.getElementById('chk-out');
+  out.textContent = 'Consultando...';
+  const r = await fetch('/api/tiny/check?sku=' + encodeURIComponent(sku));
+  if (!r.ok) {
+    const d = await r.json().catch(function () { return {}; });
+    out.textContent = 'Erro: ' + (d.detail || 'falha na consulta.');
+    return;
+  }
+  const d = await r.json();
+  if (!d.itens.length) {
+    out.textContent = 'Nenhum produto encontrado no Tiny com o código "' + d.consulta + '".';
+    return;
+  }
+  out.innerHTML = d.itens.map(function (i) {
+    return 'ID ' + i.id + ' · SKU "' + esc(i.sku) + '" · ' + esc(i.descricao) +
+      ' · situação ' + esc(i.situacao) + ' · tipo ' + esc(i.tipo);
+  }).join('<br>');
 }
 </script>
 </body>
