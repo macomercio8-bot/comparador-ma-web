@@ -40,11 +40,13 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 SESSION_SECRET = os.getenv("SESSION_SECRET", APP_PASSWORD or "ma-comercio-secret-key").strip()
 API_DELAY = float(os.getenv("TINY_SYNC_DELAY", "0.15"))  # pausa entre chamadas ao Tiny
 
-SKU_RE = re.compile(r"^[A-Za-z]{1,4}\s*[-_]?\s*\d+")
+SKU_RE = re.compile(r"^[A-Za-z]{1,4}\s*[-_]?\s*\d+$")
+CAMPOS_POR_REGISTRO = 11
 
-# Índices padrão do relatório do sistema físico (linha dividida por aspas,
-# ignorando pedaços vazios): Produto, Descrição, Grupo, Quant, U.Estoque, Custo, TotCusto
-LAYOUT_PADRAO = {"prod": 0, "desc": 1, "qty": 3, "cost": 5, "tot": 6}
+# Posições no registro do relatório do sistema físico:
+# 0 Produto | 1 Descrição | 2 Grupo | 3 Quant | 4 U.Estoque | 5 Custo
+# 6 TotCusto | 7 Vl Contab | 8 Tot Contab | 9 Empresa | 10 CNPJ
+POS_PROD, POS_DESC, POS_QTY, POS_COST, POS_TOT = 0, 1, 3, 5, 6
 
 router = APIRouter()
 
@@ -250,11 +252,6 @@ def _custo_atual(produto_id) -> Tuple[Optional[dict], str]:
 # --------------------------------------------------------------------------- #
 # Leitura do CSV do estoque físico
 # --------------------------------------------------------------------------- #
-def _norm(texto: str) -> str:
-    base = unicodedata.normalize("NFKD", str(texto or "").strip().lower())
-    return "".join(c for c in base if not unicodedata.combining(c))
-
-
 def _num(valor) -> Optional[float]:
     s = str(valor or "").strip().replace(" ", "")
     if not s:
@@ -285,139 +282,87 @@ def _detectar_texto(conteudo: bytes) -> Tuple[str, str]:
     return conteudo.decode("latin-1", errors="replace"), "latin-1"
 
 
-def _dividir(linha: str) -> List[str]:
-    return [parte.strip() for parte in linha.split('"') if parte.strip()]
-
-
-def _registros(texto: str) -> List[str]:
-    """Junta linhas quebradas: um registro do relatório termina com aspas."""
-    registros: List[str] = []
-    atual = ""
-    for linha in texto.splitlines():
-        if not linha.strip():
-            continue
-        atual = f"{atual} {linha.strip()}" if atual else linha.strip()
-        if atual.endswith('"'):
-            registros.append(atual)
-            atual = ""
-    if atual.strip():
-        registros.append(atual)
-    return registros
-
-
-def _csv_rows(texto: str, delim: str) -> List[List[str]]:
-    rows: List[List[str]] = []
-    try:
-        for row in csv.reader(io.StringIO(texto), delimiter=delim):
-            if row:
-                rows.append([str(c).strip() for c in row])
-    except Exception:  # noqa: BLE001
-        return []
-    return rows
+def _campos(texto: str) -> List[str]:
+    """Extrai todos os campos entre aspas do arquivo inteiro, ignorando
+    quebras de linha — o relatório pode vir com um campo por linha."""
+    bruto = re.findall(r'"([^"]*)"', texto)
+    return [c.strip() for c in bruto if c.strip()]
 
 
 def ler_estoque_fisico(conteudo: bytes):
     """Lê o relatório e devolve (linhas válidas, ocorrências, diagnóstico)."""
     texto, encoding = _detectar_texto(conteudo)
-    registros = _registros(texto)
+    campos = _campos(texto)
     diag = {
         "encoding": encoding,
-        "linhas_texto": len(texto.splitlines()),
-        "registros": len(registros),
+        "campos": len(campos),
+        "registros": 0,
         "ignorados": 0,
-        "amostras": [],
-        "fallback": "",
+        "amostras": campos[:8],
     }
 
-    def processar(lista: List[List[str]]):
-        layout = dict(LAYOUT_PADRAO)
-        linhas: List[dict] = []
-        ocorrencias: List[dict] = []
-        vistos = set()
-        ignorados = 0
+    linhas: List[dict] = []
+    ocorrencias: List[dict] = []
+    vistos = set()
+    i = 0
 
-        for numero, tokens in enumerate(lista, 1):
-            if len(tokens) < 4:
-                ignorados += 1
-                continue
+    while i < len(campos):
+        sku = campos[i]
+        if not SKU_RE.match(sku):
+            diag["ignorados"] += 1
+            i += 1
+            continue
 
-            nomes = [_norm(t) for t in tokens]
-            if "produto" in nomes and "quant" in nomes:
-                try:
-                    layout["prod"] = nomes.index("produto")
-                    layout["qty"] = nomes.index("quant")
-                    if "descricao" in nomes:
-                        layout["desc"] = nomes.index("descricao")
-                    if "custo" in nomes:
-                        layout["cost"] = nomes.index("custo")
-                    if "totcusto" in nomes:
-                        layout["tot"] = nomes.index("totcusto")
-                except ValueError:
-                    pass
-                continue
+        bloco = campos[i : i + CAMPOS_POR_REGISTRO]
+        if len(bloco) < CAMPOS_POR_REGISTRO:
+            diag["ignorados"] += 1
+            break
 
-            def pegar(indice: int) -> str:
-                return tokens[indice] if 0 <= indice < len(tokens) else ""
+        qty = _num(bloco[POS_QTY])
+        custo = _num(bloco[POS_COST])
+        total_arquivo = _num(bloco[POS_TOT])
 
-            sku = pegar(layout["prod"]).strip()
-            if not sku or not SKU_RE.match(sku):
-                ignorados += 1
-                continue
+        if qty is None or custo is None:
+            ocorrencias.append(
+                {"linha": i + 1, "sku": sku, "motivo": "Quant ou Custo inválido."}
+            )
+            i += 1
+            continue
 
-            qty = _num(pegar(layout["qty"]))
-            custo = _num(pegar(layout["cost"]))
-            total_arquivo = _num(pegar(layout["tot"]))
-
-            if qty is None or custo is None:
-                ocorrencias.append(
-                    {"linha": numero, "sku": sku, "motivo": "Quant ou Custo inválido."}
-                )
-                continue
-            if total_arquivo is not None and abs(qty * custo - total_arquivo) > 0.05:
-                ocorrencias.append(
-                    {
-                        "linha": numero,
-                        "sku": sku,
-                        "motivo": "Quant x Custo não confere com TotCusto.",
-                    }
-                )
-                continue
-
-            chave = sku.upper()
-            if chave in vistos:
-                ocorrencias.append(
-                    {"linha": numero, "sku": sku, "motivo": "SKU repetido no arquivo."}
-                )
-                continue
-            vistos.add(chave)
-
-            linhas.append(
+        if total_arquivo is not None and abs(qty * custo - total_arquivo) > 0.05:
+            ocorrencias.append(
                 {
-                    "linha": numero,
+                    "linha": i + 1,
                     "sku": sku,
-                    "name": pegar(layout["desc"]),
-                    "qty": qty,
-                    "cost": custo,
+                    "motivo": "Quant x Custo não confere com TotCusto.",
                 }
             )
+            i += 1
+            continue
 
-        return linhas, ocorrencias, ignorados
+        chave = sku.upper()
+        if chave in vistos:
+            ocorrencias.append(
+                {"linha": i + 1, "sku": sku, "motivo": "SKU repetido no arquivo."}
+            )
+            i += CAMPOS_POR_REGISTRO
+            continue
+        vistos.add(chave)
 
-    linhas, ocorrencias, ignorados = processar([_dividir(r) for r in registros])
+        linhas.append(
+            {
+                "linha": i + 1,
+                "sku": sku,
+                "name": bloco[POS_DESC],
+                "qty": qty,
+                "cost": custo,
+            }
+        )
+        i += CAMPOS_POR_REGISTRO
 
-    if not linhas:
-        for delim in (";", ",", "\t"):
-            alternativo = _csv_rows(texto, delim)
-            if not alternativo:
-                continue
-            linhas, ocorrencias, ignorados = processar(alternativo)
-            if linhas:
-                diag["fallback"] = f"csv('{delim}')"
-                break
-
-    diag["ignorados"] = ignorados
-    diag["amostras"] = [r[:200] for r in registros[:3]]
-    return linhas, ocorrencias, diag
+    diag["registros"] = len(linhas)
+    diag["ocorrencias"] = len(ocorrencias)
+    return linhas, ocorrencias[:200], diag
 
 
 # --------------------------------------------------------------------------- #
@@ -602,10 +547,9 @@ async def tiny_sync_preview(request: Request, fisico_csv: UploadFile = File(...)
             (
                 "Não encontrei nenhum produto no arquivo. "
                 f"Encoding: {diag.get('encoding')} | "
-                f"linhas lidas: {diag.get('linhas_texto')} | "
-                f"registros: {diag.get('registros')} | "
-                f"ignorados: {diag.get('ignorados')} | "
-                f"formato alternativo: {diag.get('fallback') or 'não usado'} | "
+                f"campos lidos: {diag.get('campos')} | "
+                f"registros válidos: {diag.get('registros')} | "
+                f"ocorrências: {diag.get('ocorrencias')} | "
                 f"amostra: {' // '.join(diag.get('amostras') or [])}"
             ),
         )
