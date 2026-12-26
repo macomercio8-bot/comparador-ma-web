@@ -3,6 +3,9 @@
 Fluxo: você envia só o CSV do estoque físico (Produto, Quant, Custo).
 O app consulta o Tiny, mostra uma prévia e só grava depois de você confirmar.
 
+Custo: é lançado como registro NOVO, com a data do dia (POST /produtos/{id}/custos).
+O histórico anterior do Tiny é preservado — nada é sobrescrito.
+
 Ativação — estas duas linhas devem estar no FINAL do app.py:
     from tiny_sync import router as tiny_sync_router
     app.include_router(tiny_sync_router)
@@ -10,10 +13,8 @@ Ativação — estas duas linhas devem estar no FINAL do app.py:
 A tela nova fica em: https://comparador-ma-web.onrender.com/tiny
 """
 
-import csv
 import hashlib
 import hmac
-import io
 import json
 import os
 import re
@@ -298,6 +299,7 @@ def ler_estoque_fisico(conteudo: bytes):
         "campos": len(campos),
         "registros": 0,
         "ignorados": 0,
+        "ocorrencias": 0,
         "amostras": campos[:8],
     }
 
@@ -455,6 +457,7 @@ def _aplicar(job_id: str) -> None:
     job["state"] = "applying"
     job["message"] = "Gravando no Tiny..."
     job["progress"]["done"] = 0
+    hoje = datetime.now().strftime("%Y-%m-%d")
 
     for indice, row in enumerate(job["rows"]):
         if row.get("applied") or row.get("status") != "ok":
@@ -490,19 +493,19 @@ def _aplicar(job_id: str) -> None:
             )
             row["stock_done"] = True
 
-            if row.get("cost_id") is not None:
-                _tiny(
-                    "PUT",
-                    f"/produtos/{row['product_id']}/custos",
-                    body=[
-                        {
-                            "id": row["cost_id"],
-                            "precoCusto": custo,
-                            "custoMedio": custo,
-                        }
-                    ],
-                )
-                row["cost_done"] = True
+            # Custo: lança um registro NOVO com a data de hoje (preserva o histórico).
+            _tiny(
+                "POST",
+                f"/produtos/{row['product_id']}/custos",
+                body=[
+                    {
+                        "precoCusto": custo,
+                        "custoMedio": custo,
+                        "data": hoje,
+                    }
+                ],
+            )
+            row["cost_done"] = True
 
             row["applied"] = True
             row["apply_message"] = "Estoque e custo atualizados."
@@ -778,7 +781,7 @@ async function carregarLinhas() {
 }
 
 async function confirmar() {
-  if (!confirm('Confirma gravar as alterações no Tiny? O estoque será substituído pelo saldo do arquivo (balanço) e o custo será atualizado.')) return;
+  if (!confirm('Confirma gravar as alterações no Tiny? O estoque será substituído pelo saldo do arquivo (balanço) e um novo registro de custo com a data de hoje será lançado.')) return;
   document.getElementById('btnApply').disabled = true;
   const r = await fetch('/api/tiny/sync/confirm/' + jobId, { method: 'POST' });
   if (!r.ok) {
