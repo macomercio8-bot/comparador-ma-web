@@ -3,15 +3,18 @@
 Fluxo: você envia só o CSV do estoque físico (Produto, Quant, Custo).
 O app consulta o Tiny, mostra uma prévia e só grava depois de você confirmar.
 
-Ativação — acrescente estas duas linhas no FINAL do app.py:
+Ativação — estas duas linhas devem estar no FINAL do app.py:
     from tiny_sync import router as tiny_sync_router
     app.include_router(tiny_sync_router)
 
 A tela nova fica em: https://comparador-ma-web.onrender.com/tiny
 """
 
-import hmac
+import csv
 import hashlib
+import hmac
+import io
+import json
 import os
 import re
 import threading
@@ -37,7 +40,7 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 SESSION_SECRET = os.getenv("SESSION_SECRET", APP_PASSWORD or "ma-comercio-secret-key").strip()
 API_DELAY = float(os.getenv("TINY_SYNC_DELAY", "0.15"))  # pausa entre chamadas ao Tiny
 
-SKU_RE = re.compile(r"^[A-Za-z]{1,4}\s*\d+$")
+SKU_RE = re.compile(r"^[A-Za-z]{1,4}\s*[-_]?\s*\d+")
 
 # Índices padrão do relatório do sistema físico (linha dividida por aspas,
 # ignorando pedaços vazios): Produto, Descrição, Grupo, Quant, U.Estoque, Custo, TotCusto
@@ -266,87 +269,155 @@ def _num(valor) -> Optional[float]:
         return None
 
 
+def _detectar_texto(conteudo: bytes) -> Tuple[str, str]:
+    if conteudo.startswith(b"\xff\xfe") or conteudo.startswith(b"\xfe\xff"):
+        return conteudo.decode("utf-16", errors="replace"), "utf-16"
+    if conteudo.count(b"\x00") > max(16, len(conteudo) // 4):
+        try:
+            return conteudo.decode("utf-16-le"), "utf-16-le"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            return conteudo.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return conteudo.decode("latin-1", errors="replace"), "latin-1"
+
+
 def _dividir(linha: str) -> List[str]:
-    """O relatório traz os campos entre aspas, sem separador. Divide por aspas."""
     return [parte.strip() for parte in linha.split('"') if parte.strip()]
 
 
-def _decodificar(conteudo: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
-        try:
-            return conteudo.decode(encoding)
-        except UnicodeDecodeError:
+def _registros(texto: str) -> List[str]:
+    """Junta linhas quebradas: um registro do relatório termina com aspas."""
+    registros: List[str] = []
+    atual = ""
+    for linha in texto.splitlines():
+        if not linha.strip():
             continue
-    return conteudo.decode("latin-1", errors="replace")
+        atual = f"{atual} {linha.strip()}" if atual else linha.strip()
+        if atual.endswith('"'):
+            registros.append(atual)
+            atual = ""
+    if atual.strip():
+        registros.append(atual)
+    return registros
 
 
-def ler_estoque_fisico(conteudo: bytes) -> Tuple[List[dict], List[dict]]:
-    """Lê o CSV/relatório e devolve (linhas válidas, ocorrências ignoradas)."""
-    texto = _decodificar(conteudo)
-    layout = dict(LAYOUT_PADRAO)
-    linhas: List[dict] = []
-    ocorrencias: List[dict] = []
-    vistos = set()
+def _csv_rows(texto: str, delim: str) -> List[List[str]]:
+    rows: List[List[str]] = []
+    try:
+        for row in csv.reader(io.StringIO(texto), delimiter=delim):
+            if row:
+                rows.append([str(c).strip() for c in row])
+    except Exception:  # noqa: BLE001
+        return []
+    return rows
 
-    for numero, bruta in enumerate(texto.splitlines(), 1):
-        if not bruta.strip():
-            continue
-        tokens = _dividir(bruta)
-        if len(tokens) < 4:
-            continue
-        nomes = [_norm(t) for t in tokens]
 
-        if "produto" in nomes and "quant" in nomes:
-            try:
-                layout["prod"] = nomes.index("produto")
-                layout["qty"] = nomes.index("quant")
-                if "descricao" in nomes:
-                    layout["desc"] = nomes.index("descricao")
-                if "custo" in nomes:
-                    layout["cost"] = nomes.index("custo")
-                if "totcusto" in nomes:
-                    layout["tot"] = nomes.index("totcusto")
-            except ValueError:
-                pass
-            continue
+def ler_estoque_fisico(conteudo: bytes):
+    """Lê o relatório e devolve (linhas válidas, ocorrências, diagnóstico)."""
+    texto, encoding = _detectar_texto(conteudo)
+    registros = _registros(texto)
+    diag = {
+        "encoding": encoding,
+        "linhas_texto": len(texto.splitlines()),
+        "registros": len(registros),
+        "ignorados": 0,
+        "amostras": [],
+        "fallback": "",
+    }
 
-        def pegar(indice: int) -> str:
-            return tokens[indice] if 0 <= indice < len(tokens) else ""
+    def processar(lista: List[List[str]]):
+        layout = dict(LAYOUT_PADRAO)
+        linhas: List[dict] = []
+        ocorrencias: List[dict] = []
+        vistos = set()
+        ignorados = 0
 
-        sku = pegar(layout["prod"]).strip()
-        if not sku or not SKU_RE.match(sku):
-            continue
+        for numero, tokens in enumerate(lista, 1):
+            if len(tokens) < 4:
+                ignorados += 1
+                continue
 
-        qty = _num(pegar(layout["qty"]))
-        custo = _num(pegar(layout["cost"]))
-        total_arquivo = _num(pegar(layout["tot"]))
+            nomes = [_norm(t) for t in tokens]
+            if "produto" in nomes and "quant" in nomes:
+                try:
+                    layout["prod"] = nomes.index("produto")
+                    layout["qty"] = nomes.index("quant")
+                    if "descricao" in nomes:
+                        layout["desc"] = nomes.index("descricao")
+                    if "custo" in nomes:
+                        layout["cost"] = nomes.index("custo")
+                    if "totcusto" in nomes:
+                        layout["tot"] = nomes.index("totcusto")
+                except ValueError:
+                    pass
+                continue
 
-        if qty is None or custo is None:
-            ocorrencias.append({"linha": numero, "sku": sku, "motivo": "Quant ou Custo inválido."})
-            continue
-        if total_arquivo is not None and abs(qty * custo - total_arquivo) > 0.05:
-            ocorrencias.append(
-                {"linha": numero, "sku": sku, "motivo": "Quant x Custo não confere com TotCusto."}
+            def pegar(indice: int) -> str:
+                return tokens[indice] if 0 <= indice < len(tokens) else ""
+
+            sku = pegar(layout["prod"]).strip()
+            if not sku or not SKU_RE.match(sku):
+                ignorados += 1
+                continue
+
+            qty = _num(pegar(layout["qty"]))
+            custo = _num(pegar(layout["cost"]))
+            total_arquivo = _num(pegar(layout["tot"]))
+
+            if qty is None or custo is None:
+                ocorrencias.append(
+                    {"linha": numero, "sku": sku, "motivo": "Quant ou Custo inválido."}
+                )
+                continue
+            if total_arquivo is not None and abs(qty * custo - total_arquivo) > 0.05:
+                ocorrencias.append(
+                    {
+                        "linha": numero,
+                        "sku": sku,
+                        "motivo": "Quant x Custo não confere com TotCusto.",
+                    }
+                )
+                continue
+
+            chave = sku.upper()
+            if chave in vistos:
+                ocorrencias.append(
+                    {"linha": numero, "sku": sku, "motivo": "SKU repetido no arquivo."}
+                )
+                continue
+            vistos.add(chave)
+
+            linhas.append(
+                {
+                    "linha": numero,
+                    "sku": sku,
+                    "name": pegar(layout["desc"]),
+                    "qty": qty,
+                    "cost": custo,
+                }
             )
-            continue
 
-        chave = sku.upper()
-        if chave in vistos:
-            ocorrencias.append({"linha": numero, "sku": sku, "motivo": "SKU repetido no arquivo."})
-            continue
-        vistos.add(chave)
+        return linhas, ocorrencias, ignorados
 
-        linhas.append(
-            {
-                "linha": numero,
-                "sku": sku,
-                "name": pegar(layout["desc"]),
-                "qty": qty,
-                "cost": custo,
-            }
-        )
+    linhas, ocorrencias, ignorados = processar([_dividir(r) for r in registros])
 
-    return linhas, ocorrencias
+    if not linhas:
+        for delim in (";", ",", "\t"):
+            alternativo = _csv_rows(texto, delim)
+            if not alternativo:
+                continue
+            linhas, ocorrencias, ignorados = processar(alternativo)
+            if linhas:
+                diag["fallback"] = f"csv('{delim}')"
+                break
+
+    diag["ignorados"] = ignorados
+    diag["amostras"] = [r[:200] for r in registros[:3]]
+    return linhas, ocorrencias, diag
 
 
 # --------------------------------------------------------------------------- #
@@ -524,11 +595,19 @@ async def tiny_sync_preview(request: Request, fisico_csv: UploadFile = File(...)
     if not conteudo:
         raise HTTPException(400, "O arquivo enviado está vazio.")
 
-    linhas, ocorrencias = ler_estoque_fisico(conteudo)
+    linhas, ocorrencias, diag = ler_estoque_fisico(conteudo)
     if not linhas:
         raise HTTPException(
             400,
-            "Não encontrei nenhum produto no arquivo. Confira se é o relatório do estoque físico.",
+            (
+                "Não encontrei nenhum produto no arquivo. "
+                f"Encoding: {diag.get('encoding')} | "
+                f"linhas lidas: {diag.get('linhas_texto')} | "
+                f"registros: {diag.get('registros')} | "
+                f"ignorados: {diag.get('ignorados')} | "
+                f"formato alternativo: {diag.get('fallback') or 'não usado'} | "
+                f"amostra: {' // '.join(diag.get('amostras') or [])}"
+            ),
         )
 
     job_id = _novo_job(fisico_csv.filename or "estoque.csv", linhas, ocorrencias)
@@ -717,7 +796,7 @@ function exibirResumo(c) {
     '<div class="mini"><b>' + c.total + '</b>linhas no arquivo</div>' +
     '<div class="mini"><b>' + c.ok + '</b>prontos para atualizar</div>' +
     '<div class="mini"><b>' + c.blocked + '</b>bloqueados</div>' +
-    '<div class="mini"><b>' + (c.applied || 0) + '</b>gravdos no Tiny</div>';
+    '<div class="mini"><b>' + (c.applied || 0) + '</b>gravados no Tiny</div>';
 }
 
 async function carregarLinhas() {
