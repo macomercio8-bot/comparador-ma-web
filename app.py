@@ -2306,7 +2306,10 @@ def home():
       a.href = URL.createObjectURL(blob);
       a.download = 'promocao_sincronizada_' + newF.name;
       a.click();
-      st.textContent = 'Planilha baixada!';
+    const antiga = parseInt(r.headers.get('X-Participar-Antiga') || '0', 10);
+    const nova = parseInt(r.headers.get('X-Participar-Nova') || '0', 10);
+    st.textContent = 'Promoção antiga: ' + antiga + ' participando · Nova promoção: ' + nova + ' participando'
+      + (antiga === nova ? ' — iguais' : ' — diferença de ' + Math.abs(antiga - nova));
     }
 
     checkSession();
