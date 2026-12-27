@@ -71,6 +71,177 @@ router = APIRouter()
 _JOBS: Dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
 
+# --------------------------------------------------------------------------- #
+# Regras versionadas no GitHub
+# --------------------------------------------------------------------------- #
+import base64
+
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.getenv("GITHUB_REPO", "macomercio8-bot/comparador-ma-web").strip()
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip()
+GITHUB_RULES_DIR = os.getenv("GITHUB_RULES_DIR", "").strip().strip("/")
+GITHUB_API = "https://api.github.com"
+
+ARQUIVOS_REGRAS = {
+    "itens_extras_erp.json",
+    "itens_ignorados_erp.json",
+    "itens_espelhados_erp.json",
+    "kits_composicao_erp.json",
+}
+
+_GH_CACHE: Dict[str, tuple] = {}
+_GH_TTL = 20.0
+
+
+def _gh_ativo() -> bool:
+    return bool(GITHUB_TOKEN and GITHUB_REPO)
+
+
+def _gh_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _gh_caminho(nome: str) -> str:
+    return f"{GITHUB_RULES_DIR}/{nome}" if GITHUB_RULES_DIR else nome
+
+
+def _gh_ler(nome: str):
+    """Le do repositorio. Devolve (dados, sha) ou (None, None) se nao existir."""
+    r = requests.get(
+        f"{GITHUB_API}/repos/{GITHUB_REPO}/contents/{_gh_caminho(nome)}",
+        headers=_gh_headers(),
+        params={"ref": GITHUB_BRANCH},
+        timeout=20,
+    )
+    if r.status_code == 404:
+        return None, None
+    if not r.ok:
+        raise RuntimeError(f"GitHub GET {nome}: HTTP {r.status_code}")
+    d = r.json()
+    conteudo = base64.b64decode(d.get("content", "") or "").decode("utf-8")
+    return (json.loads(conteudo) if conteudo.strip() else None), d.get("sha")
+
+
+def _gh_gravar(nome: str, data, sha: Optional[str], mensagem: str) -> Optional[str]:
+    """Cria/atualiza o arquivo no repositorio. Devolve o novo sha."""
+    corpo = json.dumps(data, ensure_ascii=False, indent=2)
+    payload = {
+        "message": mensagem,
+        "content": base64.b64encode(corpo.encode("utf-8")).decode("ascii"),
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        payload["sha"] = sha
+    r = requests.put(
+        f"{GITHUB_API}/repos/{GITHUB_REPO}/contents/{_gh_caminho(nome)}",
+        headers=_gh_headers(),
+        json=payload,
+        timeout=30,
+    )
+    if r.status_code in (409, 422):
+        _, novo_sha = _gh_ler(nome)
+        payload.pop("sha", None)
+        if novo_sha:
+            payload["sha"] = novo_sha
+        r = requests.put(
+            f"{GITHUB_API}/repos/{GITHUB_REPO}/contents/{_gh_caminho(nome)}",
+            headers=_gh_headers(),
+            json=payload,
+            timeout=30,
+        )
+    if not r.ok:
+        raise RuntimeError(f"GitHub PUT {nome}: HTTP {r.status_code}")
+    return (r.json().get("content") or {}).get("sha")
+
+# --------------------------------------------------------------------------- #
+# Regras versionadas no GitHub
+# --------------------------------------------------------------------------- #
+import base64
+
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.getenv("GITHUB_REPO", "macomercio8-bot/comparador-ma-web").strip()
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip()
+GITHUB_RULES_DIR = os.getenv("GITHUB_RULES_DIR", "").strip().strip("/")
+GITHUB_API = "https://api.github.com"
+
+ARQUIVOS_REGRAS = {
+    "itens_extras_erp.json",
+    "itens_ignorados_erp.json",
+    "itens_espelhados_erp.json",
+    "kits_composicao_erp.json",
+}
+
+_GH_CACHE: Dict[str, tuple] = {}
+_GH_TTL = 20.0
+
+
+def _gh_ativo() -> bool:
+    return bool(GITHUB_TOKEN and GITHUB_REPO)
+
+
+def _gh_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _gh_caminho(nome: str) -> str:
+    return f"{GITHUB_RULES_DIR}/{nome}" if GITHUB_RULES_DIR else nome
+
+
+def _gh_ler(nome: str):
+    """Le do repositorio. Devolve (dados, sha) ou (None, None) se nao existir."""
+    r = requests.get(
+        f"{GITHUB_API}/repos/{GITHUB_REPO}/contents/{_gh_caminho(nome)}",
+        headers=_gh_headers(),
+        params={"ref": GITHUB_BRANCH},
+        timeout=20,
+    )
+    if r.status_code == 404:
+        return None, None
+    if not r.ok:
+        raise RuntimeError(f"GitHub GET {nome}: HTTP {r.status_code}")
+    d = r.json()
+    conteudo = base64.b64decode(d.get("content", "") or "").decode("utf-8")
+    return (json.loads(conteudo) if conteudo.strip() else None), d.get("sha")
+
+
+def _gh_gravar(nome: str, data, sha: Optional[str], mensagem: str) -> Optional[str]:
+    """Cria/atualiza o arquivo no repositorio. Devolve o novo sha."""
+    corpo = json.dumps(data, ensure_ascii=False, indent=2)
+    payload = {
+        "message": mensagem,
+        "content": base64.b64encode(corpo.encode("utf-8")).decode("ascii"),
+        "branch": GITHUB_BRANCH,
+    }
+    if sha:
+        payload["sha"] = sha
+    r = requests.put(
+        f"{GITHUB_API}/repos/{GITHUB_REPO}/contents/{_gh_caminho(nome)}",
+        headers=_gh_headers(),
+        json=payload,
+        timeout=30,
+    )
+    if r.status_code in (409, 422):
+        _, novo_sha = _gh_ler(nome)
+        payload.pop("sha", None)
+        if novo_sha:
+            payload["sha"] = novo_sha
+        r = requests.put(
+            f"{GITHUB_API}/repos/{GITHUB_REPO}/contents/{_gh_caminho(nome)}",
+            headers=_gh_headers(),
+            json=payload,
+            timeout=30,
+        )
+    if not r.ok:
+        raise RuntimeError(f"GitHub PUT {nome}: HTTP {r.status_code}")
+    return (r.json().get("content") or {}).get("sha")
 
 # --------------------------------------------------------------------------- #
 # Autenticação (usa o mesmo cookie do app principal)
@@ -119,11 +290,33 @@ def _numkey(valor: str) -> str:
     digitos = re.sub(r"\D", "", str(valor or ""))
     return digitos if digitos else _nkey(valor)
 
-
-# --------------------------------------------------------------------------- #
+# -------------------------------------------------------------------------
 # Regras (mesmos arquivos usados pelo Comparador)
-# --------------------------------------------------------------------------- #
+# -------------------------------------------------------------------------
+def _gravar_local(path: str, data) -> None:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
 def _load_json(path: str, default):
+    nome = os.path.basename(path)
+    if _gh_ativo() and nome in ARQUIVOS_REGRAS:
+        try:
+            agora = time.time()
+            guardado = _GH_CACHE.get(nome)
+            if guardado and agora - guardado[0] < _GH_TTL:
+                dados, sha = guardado[1], guardado[2]
+            else:
+                dados, sha = _gh_ler(nome)
+                _GH_CACHE[nome] = (agora, dados, sha)
+            if dados is not None:
+                _gravar_local(path, dados)
+                return dados
+        except Exception:  # noqa: BLE001
+            pass
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -132,10 +325,20 @@ def _load_json(path: str, default):
             pass
     return default
 
-
 def _save_json(path: str, data) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    _gravar_local(path, data)
+    nome = os.path.basename(path)
+    if _gh_ativo() and nome in ARQUIVOS_REGRAS:
+        try:
+            _, sha = _gh_ler(nome)
+            novo = _gh_gravar(nome, data, sha, f"regras: atualizar {nome}")
+            _GH_CACHE[nome] = (time.time(), data, novo)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, f"Nao foi possivel gravar no GitHub: {exc}")
+
+
+def _regras():
+
 
 
 def _regras():
