@@ -1406,7 +1406,6 @@ def _set_merged_safe(ws, r: int, c: int, val):
 
     cell.value = val
 
-
 @app.post("/api/promocao/sincronizar")
 async def sincronizar_promocao(
     request: Request,
@@ -1445,27 +1444,28 @@ async def sincronizar_promocao(
 
         c_mlb_o = next((v for k, v in h_old.items() if "mero do an" in k), 2)
         c_sku_o = next((v for k, v in h_old.items() if k == "sku" or "(sku)" in k), 3)
-        c_act_o = next((v for k, v in h_old.items() if "fazer com este an" in k), 16)
+        c_st_o = next((v for k, v in h_old.items() if "status da promo" in k), 14)
 
-        # Decisao de cada anuncio na promocao antiga (Participar / Nao participar)
-        decidir_por_mlb = {}
-        sku_decisoes = {}
+        # So quem esta com Status "Ativo" na promocao antiga participa da nova.
+        ativo_por_mlb = {}
+        sku_status = {}
         for r in range(r_old + 1, ws_old.max_row + 1):
-            acao = str(ws_old.cell(r, c_act_o).value or "").strip()
-            if not acao:
+            status = str(ws_old.cell(r, c_st_o).value or "").strip().lower()
+            if not status:
                 continue
             mlb = _chave(ws_old.cell(r, c_mlb_o).value)
             sku = _chave(ws_old.cell(r, c_sku_o).value)
+            ativo = status == "ativo"
             if mlb:
-                decidir_por_mlb[mlb] = acao
+                ativo_por_mlb[mlb] = ativo
             if sku:
-                sku_decisoes.setdefault(sku, set()).add(acao.lower())
+                sku_status.setdefault(sku, set()).add(ativo)
 
-        # SKU so serve de reserva quando a decisao e sempre a mesma
-        decidir_por_sku = {}
-        for sku, acoes in sku_decisoes.items():
-            if len(acoes) == 1:
-                decidir_por_sku[sku] = acoes.pop()
+        # SKU so serve de reserva quando o status e sempre o mesmo
+        ativo_por_sku = {}
+        for sku, marcas in sku_status.items():
+            if len(marcas) == 1:
+                ativo_por_sku[sku] = next(iter(marcas))
 
         wb_new = openpyxl.load_workbook(new_path)
         ws_new = (
@@ -1482,12 +1482,17 @@ async def sincronizar_promocao(
         for r in range(r_new + 1, ws_new.max_row + 1):
             mlb = _chave(ws_new.cell(r, c_mlb_n).value)
             sku = _chave(ws_new.cell(r, c_sku_n).value)
-            acao = decidir_por_mlb.get(mlb) or decidir_por_sku.get(sku)
+            if mlb in ativo_por_mlb:
+                ativo = ativo_por_mlb[mlb]
+            elif sku in ativo_por_sku:
+                ativo = ativo_por_sku[sku]
+            else:
+                ativo = False
             _set_merged_safe(
                 ws_new,
                 r,
                 c_act_n,
-                acao if acao else "Não participar",
+                "Participar" if ativo else "Não participar",
             )
 
         out = io.BytesIO()
