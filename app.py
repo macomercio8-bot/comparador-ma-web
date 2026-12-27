@@ -1461,49 +1461,63 @@ def _data_fim_vigencia(valor):
             return None
 
     return None
+    
+_ERRO_VIGENCIA = ""
 
 
-def _salvar_vigencia(dia) -> None:
+def _salvar_vigencia(dia) -> bool:
+    """Grava a data de encerramento no GitHub. Devolve True/False."""
+    global _ERRO_VIGENCIA
     try:
         import tiny_sync
 
         if not tiny_sync._gh_ativo():
-            return
+            _ERRO_VIGENCIA = "GitHub nao configurado no Render (GITHUB_TOKEN / GITHUB_REPO)."
+            return False
         _, sha = tiny_sync._gh_ler("promo_vigencia.json")
         tiny_sync._gh_gravar(
             "promo_vigencia.json",
-            {"fim": dia.isoformat()},
+            {
+                "fim": dia.isoformat(),
+                "gravado_em": datetime.now().isoformat(timespec="seconds"),
+            },
             sha,
             "promo: data de encerramento",
         )
-    except Exception:  # noqa: BLE001
-        pass
+        _ERRO_VIGENCIA = ""
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _ERRO_VIGENCIA = str(exc)
+        return False
 
 
 def _ler_vigencia():
+    """Le do GitHub a ultima data gravada. Devolve (fim_iso, erro)."""
     try:
         import tiny_sync
 
         if not tiny_sync._gh_ativo():
-            return None
+            return None, "GitHub nao configurado no Render (GITHUB_TOKEN / GITHUB_REPO)."
         dados, _ = tiny_sync._gh_ler("promo_vigencia.json")
         if isinstance(dados, dict):
-            return dados.get("fim") or None
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+            return dados.get("fim") or None, ""
+        return None, ""
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
 
 
 @app.get("/api/promo/aviso")
 def promo_aviso(request: Request, x_app_password: Optional[str] = Header(default=None)):
     check_auth(request, x_app_password)
-    fim_txt = _ler_vigencia()
+    fim_txt, erro = _ler_vigencia()
+    if erro:
+        return {"tem_data": False, "erro": erro}
     if not fim_txt:
-        return {"tem_data": False}
+        return {"tem_data": False, "erro": _ERRO_VIGENCIA}
     try:
         fim = datetime.strptime(str(fim_txt), "%Y-%m-%d").date()
     except ValueError:
-        return {"tem_data": False}
+        return {"tem_data": False, "erro": "Data gravada invalida: " + str(fim_txt)}
     hoje = datetime.now().date()
     return {
         "tem_data": True,
@@ -1623,8 +1637,11 @@ async def sincronizar_promocao(
             else:
                 _set_merged_safe(ws_new, r, c_act_n, "Não participar")
 
+        fim_iso = ""
+        salvo = "0"
         if maior_fim:
-            _salvar_vigencia(maior_fim)
+            fim_iso = maior_fim.isoformat()
+            salvo = "1" if _salvar_vigencia(maior_fim) else "0"
 
         out = io.BytesIO()
         wb_new.save(out)
@@ -1644,6 +1661,8 @@ async def sincronizar_promocao(
                 "Content-Disposition": f'attachment; filename="{nome_saida}"',
                 "X-Participar-Antiga": str(total_ativo_antiga),
                 "X-Participar-Nova": str(total_participar_nova),
+                "X-Promo-Fim": fim_iso,
+                "X-Promo-Salvo": salvo,
             },
         )
     finally:
@@ -2157,10 +2176,11 @@ def home():
         const r = await fetch('/api/promo/aviso');
         if (!r.ok) return;
         const d = await r.json();
-        if (!d.tem_data) {
-          el.className = 'aviso';
-          el.textContent = 'Promoção Mercado Livre: ainda não tenho a data de encerramento. Rode a sincronização na aba "Atualizar Promoção" e a data aparece aqui.';
-        } else if (d.dias > 1) {
+           if (!d.tem_data) {
+                el.className = 'aviso';
+                el.textContent = 'Promoção Mercado Livre: ainda não tenho a data de encerramento. Rode a sincronização na aba "Atualizar Promoção" e a data aparece aqui.'
+                    + (d.erro ? ' (' + d.erro + ')' : '');
+            } else if (d.dias > 1) {
           el.className = 'aviso';
           el.textContent = 'Promoção Mercado Livre encerra em ' + d.fim + ' (faltam ' + d.dias + ' dias).';
         } else if (d.dias === 1) {
@@ -2456,8 +2476,14 @@ def home():
     const antiga = parseInt(r.headers.get('X-Participar-Antiga') || '0', 10);
     const nova = parseInt(r.headers.get('X-Participar-Nova') || '0', 10);
     st.textContent = 'Promoção antiga: ' + antiga + ' participando · Nova promoção: ' + nova + ' participando'
-        + (antiga === nova ? ' - iguais' : ' - diferença de ' + Math.abs(antiga - nova));
-    carregarAvisoPromo();
+         + (antiga === nova ? ' - iguais' : ' - diferença de ' + Math.abs(antiga - nova));
+    const fimPromo = r.headers.get('X-Promo-Fim') || '';
+    const salvoPromo = r.headers.get('X-Promo-Salvo') || '0';
+    if (!fimPromo) {
+      alert('Não consegui ler a data de encerramento na coluna "Vigência" da planilha nova.');
+    } else if (salvoPromo !== '1') {
+      alert('Li a data ' + fimPromo + ', mas não consegui gravar no GitHub. Motivo: ' + (document.getElementById('promo-aviso').textContent || 'permissão do token'));
+    }
   }
 
     checkSession();
