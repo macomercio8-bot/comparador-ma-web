@@ -1444,28 +1444,40 @@ async def sincronizar_promocao(
 
         c_mlb_o = next((v for k, v in h_old.items() if "mero do an" in k), 2)
         c_sku_o = next((v for k, v in h_old.items() if k == "sku" or "(sku)" in k), 3)
+        c_pct_o = next((v for k, v in h_old.items() if "porcentagem" in k), 7)
+        c_fin_o = next((v for k, v in h_old.items() if "preço final" in k), 8)
         c_st_o = next((v for k, v in h_old.items() if "status da promo" in k), 14)
 
-        # So quem esta com Status "Ativo" na promocao antiga participa da nova.
-        ativo_por_mlb = {}
-        sku_status = {}
+        # Guarda a decisao e os valores de desconto de cada anuncio da antiga
+        por_mlb = {}
+        sku_recs = {}
         for r in range(r_old + 1, ws_old.max_row + 1):
             status = str(ws_old.cell(r, c_st_o).value or "").strip().lower()
             if not status:
                 continue
+            rec = {
+                "ativo": status == "ativo",
+                "pct": ws_old.cell(r, c_pct_o).value,
+                "fin": ws_old.cell(r, c_fin_o).value,
+            }
             mlb = _chave(ws_old.cell(r, c_mlb_o).value)
             sku = _chave(ws_old.cell(r, c_sku_o).value)
-            ativo = status == "ativo"
             if mlb:
-                ativo_por_mlb[mlb] = ativo
+                por_mlb[mlb] = rec
             if sku:
-                sku_status.setdefault(sku, set()).add(ativo)
+                sku_recs.setdefault(sku, []).append(rec)
 
-        # SKU so serve de reserva quando o status e sempre o mesmo
-        ativo_por_sku = {}
-        for sku, marcas in sku_status.items():
-            if len(marcas) == 1:
-                ativo_por_sku[sku] = next(iter(marcas))
+        # SKU so serve de reserva quando todas as linhas do SKU sao iguais
+        por_sku = {}
+        for sku, recs in sku_recs.items():
+            primeiro = recs[0]
+            if all(
+                x["ativo"] == primeiro["ativo"]
+                and x["pct"] == primeiro["pct"]
+                and x["fin"] == primeiro["fin"]
+                for x in recs
+            ):
+                por_sku[sku] = primeiro
 
         wb_new = openpyxl.load_workbook(new_path)
         ws_new = (
@@ -1477,23 +1489,23 @@ async def sincronizar_promocao(
 
         c_mlb_n = next((v for k, v in h_new.items() if "mero do an" in k), 2)
         c_sku_n = next((v for k, v in h_new.items() if k == "sku" or "(sku)" in k), 3)
+        c_pct_n = next((v for k, v in h_new.items() if "porcentagem" in k), 7)
+        c_fin_n = next((v for k, v in h_new.items() if "preço final" in k), 8)
         c_act_n = next((v for k, v in h_new.items() if "fazer com este an" in k), 16)
 
         for r in range(r_new + 1, ws_new.max_row + 1):
             mlb = _chave(ws_new.cell(r, c_mlb_n).value)
             sku = _chave(ws_new.cell(r, c_sku_n).value)
-            if mlb in ativo_por_mlb:
-                ativo = ativo_por_mlb[mlb]
-            elif sku in ativo_por_sku:
-                ativo = ativo_por_sku[sku]
+            rec = por_mlb.get(mlb) or por_sku.get(sku)
+
+            if rec and rec["ativo"]:
+                if rec["pct"] not in (None, ""):
+                    _set_merged_safe(ws_new, r, c_pct_n, rec["pct"])
+                if rec["fin"] not in (None, ""):
+                    _set_merged_safe(ws_new, r, c_fin_n, rec["fin"])
+                _set_merged_safe(ws_new, r, c_act_n, "Participar")
             else:
-                ativo = False
-            _set_merged_safe(
-                ws_new,
-                r,
-                c_act_n,
-                "Participar" if ativo else "Não participar",
-            )
+                _set_merged_safe(ws_new, r, c_act_n, "Não participar")
 
         out = io.BytesIO()
         wb_new.save(out)
