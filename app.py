@@ -92,19 +92,74 @@ def check_auth(
 
 # Persistência JSON das regras do ERP
 
+_ARQUIVOS_REGRAS = {
+    "itens_extras_erp.json",
+    "itens_ignorados_erp.json",
+    "itens_espelhados_erp.json",
+    "kits_composicao_erp.json",
+}
+
+
+def _gh_pronto() -> bool:
+    try:
+        import tiny_sync
+
+        return bool(tiny_sync._gh_ativo())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _load_json_local(path: str, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return default
+
+
 def _load_json(path: str, default):
+    nome = os.path.basename(path)
+
+    if nome in _ARQUIVOS_REGRAS and _gh_pronto():
+        try:
+            import tiny_sync
+
+            dados, _ = tiny_sync._gh_ler(nome)
+            if dados is not None:
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(dados, f, ensure_ascii=False, indent=2)
+                except OSError:
+                    pass
+                return dados
+        except Exception:  # noqa: BLE001
+            pass
+
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
     return default
-
 
 def _save_json(path: str, data):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+    nome = os.path.basename(path)
+
+    if nome in _ARQUIVOS_REGRAS and _gh_pronto():
+        try:
+            import tiny_sync
+
+            _, sha = tiny_sync._gh_ler(nome)
+            tiny_sync._gh_gravar(nome, data, sha, f"regras: atualizar {nome}")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                502,
+                f"Não foi possível gravar {nome} no GitHub: {exc}",
+            )
 
 
 def load_rules():
@@ -1072,7 +1127,46 @@ def get_rules(
         "kits": _load_json(KITS_FILE, {}),
     }
 
+@app.post("/api/rules/salvar")
+def salvar_regras_github(
+    request: Request,
+    x_app_password: Optional[str] = Header(default=None),
+):
+    check_auth(request, x_app_password)
 
+    if not _gh_pronto():
+        return JSONResponse(
+            {
+                "ok": False,
+                "erro": "GitHub não configurado no Render (GITHUB_TOKEN / GITHUB_REPO).",
+            },
+            status_code=400,
+        )
+
+    arquivos = {
+        "itens_extras_erp.json": EXTRAS_FILE,
+        "itens_ignorados_erp.json": IGNORED_FILE,
+        "itens_espelhados_erp.json": SHARED_FILE,
+        "kits_composicao_erp.json": KITS_FILE,
+    }
+    salvos = []
+
+    try:
+        import tiny_sync
+
+        for nome, caminho in arquivos.items():
+            dados = _load_json_local(caminho, {})
+            _, sha = tiny_sync._gh_ler(nome)
+            tiny_sync._gh_gravar(nome, dados, sha, f"regras: atualizar {nome}")
+            salvos.append(nome)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            {"ok": False, "erro": str(exc), "salvos": salvos},
+            status_code=502,
+        )
+
+    return {"ok": True, "salvos": salvos}
+    
 @app.post("/api/rules/extras")
 def add_extra(request: Request, payload: dict):
     check_auth(request)
@@ -2112,6 +2206,9 @@ def home():
             <button class="btn btn-sm" onclick="addExtra()">+</button>
           </div>
           <table><thead><tr><th>SKU</th><th>Mínimo</th><th></th></tr></thead><tbody id="tb-extras"></tbody></table>
+                    <div class="row" style="margin-top:10px;">
+            <button class="btn btn-green btn-sm" onclick="salvarRegras(this)">Salvar no GitHub</button>
+          </div>
         </div>
 
         <div class="card">
@@ -2122,6 +2219,9 @@ def home():
             <button class="btn btn-red btn-sm" onclick="addIgnored()">+</button>
           </div>
           <table><thead><tr><th>SKU</th><th>Obs</th><th></th></tr></thead><tbody id="tb-ignored"></tbody></table>
+                    <div class="row" style="margin-top:10px;">
+            <button class="btn btn-green btn-sm" onclick="salvarRegras(this)">Salvar no GitHub</button>
+          </div>
         </div>
 
         <div class="card">
@@ -2131,6 +2231,9 @@ def home():
             <button class="btn btn-green btn-sm" onclick="addShared()">Salvar</button>
           </div>
           <table><thead><tr><th>Grupos</th><th></th></tr></thead><tbody id="tb-shared"></tbody></table>
+                    <div class="row" style="margin-top:10px;">
+            <button class="btn btn-green btn-sm" onclick="salvarRegras(this)">Salvar no GitHub</button>
+          </div>
         </div>
       </div>
 
@@ -2142,6 +2245,9 @@ def home():
           <button class="btn btn-sm" onclick="addKit()">Salvar Kit</button>
         </div>
         <table><thead><tr><th>SKU do Kit</th><th>Composição</th><th></th></tr></thead><tbody id="tb-kits"></tbody></table>
+                <div class="row" style="margin-top:10px;">
+          <button class="btn btn-green btn-sm" onclick="salvarRegras(this)">Salvar no GitHub</button>
+        </div>
       </div>
     </div>
 
@@ -2246,6 +2352,27 @@ def home():
       el.textContent = d.ok
         ? d.message
         : ('Erro: ' + (d.error || 'Falha ao testar a API do Tiny.'));
+    }
+
+    async function salvarRegras(btn) {
+      const txt = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Salvando...';
+      try {
+        const r = await fetch('/api/rules/salvar', { method: 'POST' });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || !d.ok) {
+          alert('Não consegui salvar no GitHub: ' + (d.erro || ('HTTP ' + r.status)));
+          btn.textContent = txt;
+        } else {
+          btn.textContent = 'Salvo no GitHub ✓';
+          setTimeout(() => { btn.textContent = txt; }, 2500);
+        }
+      } catch (e) {
+        alert('Falha de conexão ao salvar: ' + e);
+        btn.textContent = txt;
+      }
+      btn.disabled = false;
     }
 
     async function loadRules() {
