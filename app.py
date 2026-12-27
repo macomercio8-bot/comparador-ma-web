@@ -1448,7 +1448,7 @@ async def sincronizar_promocao(
         c_fin_o = next((v for k, v in h_old.items() if "preço final" in k), 8)
         c_st_o = next((v for k, v in h_old.items() if "status da promo" in k), 14)
 
-        # Guarda a decisao e os valores de desconto de cada anuncio da antiga
+        total_ativo_antiga = 0
         por_mlb = {}
         sku_recs = {}
         for r in range(r_old + 1, ws_old.max_row + 1):
@@ -1460,6 +1460,8 @@ async def sincronizar_promocao(
                 "pct": ws_old.cell(r, c_pct_o).value,
                 "fin": ws_old.cell(r, c_fin_o).value,
             }
+            if rec["ativo"]:
+                total_ativo_antiga += 1
             mlb = _chave(ws_old.cell(r, c_mlb_o).value)
             sku = _chave(ws_old.cell(r, c_sku_o).value)
             if mlb:
@@ -1467,7 +1469,6 @@ async def sincronizar_promocao(
             if sku:
                 sku_recs.setdefault(sku, []).append(rec)
 
-        # SKU so serve de reserva quando todas as linhas do SKU sao iguais
         por_sku = {}
         for sku, recs in sku_recs.items():
             primeiro = recs[0]
@@ -1493,6 +1494,7 @@ async def sincronizar_promocao(
         c_fin_n = next((v for k, v in h_new.items() if "preço final" in k), 8)
         c_act_n = next((v for k, v in h_new.items() if "fazer com este an" in k), 16)
 
+        total_participar_nova = 0
         for r in range(r_new + 1, ws_new.max_row + 1):
             mlb = _chave(ws_new.cell(r, c_mlb_n).value)
             sku = _chave(ws_new.cell(r, c_sku_n).value)
@@ -1504,6 +1506,7 @@ async def sincronizar_promocao(
                 if rec["fin"] not in (None, ""):
                     _set_merged_safe(ws_new, r, c_fin_n, rec["fin"])
                 _set_merged_safe(ws_new, r, c_act_n, "Participar")
+                total_participar_nova += 1
             else:
                 _set_merged_safe(ws_new, r, c_act_n, "Não participar")
 
@@ -1523,6 +1526,8 @@ async def sincronizar_promocao(
             ),
             headers={
                 "Content-Disposition": f'attachment; filename="{nome_saida}"',
+                "X-Participar-Antiga": str(total_ativo_antiga),
+                "X-Participar-Nova": str(total_participar_nova),
             },
         )
     finally:
