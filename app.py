@@ -1407,9 +1407,12 @@ def _set_merged_safe(ws, r: int, c: int, val):
     cell.value = val
 
 _MESES_PT = {
-    "janeiro": 1, "fevereiro": 2, "março": 3, "marco": 3, "abril": 4,
-    "maio": 5, "junho": 6, "julho": 7, "agosto": 8, "setembro": 9,
-    "outubro": 10, "novembro": 11, "dezembro": 12,
+    "janeiro": 1, "jan": 1, "fevereiro": 2, "fev": 2,
+    "março": 3, "marco": 3, "mar": 3, "abril": 4, "abr": 4,
+    "maio": 5, "mai": 5, "junho": 6, "jun": 6, "julho": 7, "jul": 7,
+    "agosto": 8, "ago": 8, "setembro": 9, "set": 9,
+    "outubro": 10, "out": 10, "novembro": 11, "nov": 11,
+    "dezembro": 12, "dez": 12,
 }
 
 
@@ -1429,38 +1432,46 @@ def _data_fim_vigencia(valor):
     if not txt:
         return None
 
-    alvo = txt.split(" a ")[-1]
+    anos = [int(a) for a in re.findall(r"\b(20\d{2})\b", txt)]
+    ano_padrao = max(anos) if anos else None
+    hoje = datetime.now().date()
 
-    m = re.search(r"(\d{1,2})\s+de\s+([a-zç]+)\s+de\s+(\d{4})", alvo)
-    if m:
+    datas = []
+
+    for m in re.finditer(
+        r"(\d{1,2})\s*(?:de\s+)?([a-zç]{3,})(?:\s*(?:de\s+)?(\d{4}))?",
+        txt,
+    ):
+        dia = int(m.group(1))
         mes = _MESES_PT.get(m.group(2))
-        if mes:
-            try:
-                return datetime(int(m.group(3)), mes, int(m.group(1))).date()
-            except ValueError:
-                return None
-
-    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", alvo)
-    if m:
-        dia, mes, ano = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if ano < 100:
-            ano += 2000
+        if not mes:
+            continue
+        ano = int(m.group(3)) if m.group(3) else ano_padrao
+        if not ano:
+            ano = hoje.year if mes >= hoje.month else hoje.year + 1
         try:
-            return datetime(ano, mes, dia).date()
+            datas.append(datetime(ano, mes, dia).date())
         except ValueError:
-            return None
+            continue
 
-    m = re.search(r"(\d{1,2})/(\d{1,2})", alvo)
-    if m:
+    for m in re.finditer(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", txt):
         dia, mes = int(m.group(1)), int(m.group(2))
-        hoje = datetime.now().date()
-        ano = hoje.year if mes >= hoje.month else hoje.year + 1
+        if not 1 <= mes <= 12:
+            continue
+        if m.group(3):
+            ano = int(m.group(3))
+            if ano < 100:
+                ano += 2000
+        else:
+            ano = ano_padrao or (hoje.year if mes >= hoje.month else hoje.year + 1)
         try:
-            return datetime(ano, mes, dia).date()
+            datas.append(datetime(ano, mes, dia).date())
         except ValueError:
-            return None
+            continue
 
-    return None
+    if not datas:
+        return None
+    return max(datas)
     
 _ERRO_VIGENCIA = ""
 
@@ -1613,15 +1624,15 @@ async def sincronizar_promocao(
         c_pct_n = next((v for k, v in h_new.items() if "porcentagem" in k), 7)
         c_fin_n = next((v for k, v in h_new.items() if "preço final" in k), 8)
         c_act_n = next((v for k, v in h_new.items() if "fazer com este an" in k), 16)
-        c_vig_n = next((v for k, v in h_new.items() if "vig" in k), -1)
-
-        total_participar_nova = 0
         maior_fim = None
-        for r in range(r_new + 1, ws_new.max_row + 1):
-            if c_vig_n > 0:
-                d = _data_fim_vigencia(ws_new.cell(r, c_vig_n).value)
+        for linha in ws_new.iter_rows(min_row=r_new + 1, values_only=True):
+            for val in linha:
+                d = _data_fim_vigencia(val)
                 if d and (maior_fim is None or d > maior_fim):
                     maior_fim = d
+
+        total_participar_nova = 0
+        for r in range(r_new + 1, ws_new.max_row + 1):
 
             mlb = _chave(ws_new.cell(r, c_mlb_n).value)
             sku = _chave(ws_new.cell(r, c_sku_n).value)
