@@ -1415,7 +1415,6 @@ _MESES_PT = {
     "dezembro": 12, "dez": 12,
 }
 
-
 def _data_fim_vigencia(valor):
     """Extrai a data final do texto de vigencia da planilha do Mercado Livre."""
     if valor is None:
@@ -1430,6 +1429,12 @@ def _data_fim_vigencia(valor):
 
     txt = str(valor).strip().lower()
     if not txt:
+        return None
+
+    # Só aceita texto que pareça período de promoção
+    tem_mes = any(nome in txt for nome in _MESES_PT)
+    tem_faixa = (" a " in txt) or (" até " in txt) or (" ate " in txt) or ("-" in txt)
+    if not tem_mes and not tem_faixa:
         return None
 
     anos = [int(a) for a in re.findall(r"\b(20\d{2})\b", txt)]
@@ -1624,12 +1629,28 @@ async def sincronizar_promocao(
         c_pct_n = next((v for k, v in h_new.items() if "porcentagem" in k), 7)
         c_fin_n = next((v for k, v in h_new.items() if "preço final" in k), 8)
         c_act_n = next((v for k, v in h_new.items() if "fazer com este an" in k), 16)
+        c_vig_n = -1
+        for rr in range(1, min(12, ws_new.max_row + 1)):
+            for cc in range(1, ws_new.max_column + 1):
+                v = str(ws_new.cell(rr, cc).value or "").strip().lower()
+                if "vig" in v or "periodo" in v or "período" in v:
+                    c_vig_n = cc
+                    break
+            if c_vig_n > 0:
+                break
+
         maior_fim = None
-        for linha in ws_new.iter_rows(min_row=r_new + 1, values_only=True):
-            for val in linha:
-                d = _data_fim_vigencia(val)
+        if c_vig_n > 0:
+            for r in range(r_new + 1, ws_new.max_row + 1):
+                d = _data_fim_vigencia(ws_new.cell(r, c_vig_n).value)
                 if d and (maior_fim is None or d > maior_fim):
                     maior_fim = d
+        if maior_fim is None:
+            for linha in ws_new.iter_rows(min_row=r_new + 1, values_only=True):
+                for val in linha:
+                    d = _data_fim_vigencia(val)
+                    if d and (maior_fim is None or d > maior_fim):
+                        maior_fim = d
 
         total_participar_nova = 0
         for r in range(r_new + 1, ws_new.max_row + 1):
