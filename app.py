@@ -1959,11 +1959,14 @@ def home():
   <div id="app-screen">
     <div class="topbar">
       <h1>Comparador MA Comércio (Online)</h1>
-      <div style="display:flex; gap:10px; align-items:center;">
+            <div style="display:flex; gap:10px; align-items:center;">
+        <button class="btn btn-sm" onclick="location.href='/api/tiny/auth'">Autenticar Tiny</button>
+        <button class="btn btn-sm" onclick="location.href='/tiny'">Enviar estoque físico</button>
         <button class="btn btn-sm" onclick="pingTiny()">Testar Tiny API</button>
         <span id="tiny-status" class="status"></span>
         <button class="btn btn-red btn-sm" onclick="doLogout()">Sair</button>
       </div>
+
     </div>
 
     <div class="tabs">
@@ -1972,34 +1975,14 @@ def home():
       <button class="tab" onclick="showTab('promo', this)">Atualizar Promoção</button>
     </div>
 
-    <!-- ABA 1: COMPARADOR / ERP -->
+     <!-- ABA 1: COMPARADOR / ERP -->
     <div id="tab-cmp" class="panel active">
       <div class="card">
-        <h2>1. Comparar Estoque e Gerar Planilha ERP</h2>
-        <div class="row">
-          <label style="min-width:190px;font-weight:600;">Estoque Físico (CSV):</label>
-          <input id="phys-csv" type="file" accept=".csv">
-        </div>
-        <div class="row">
-          <label style="min-width:190px;font-weight:600;">Estoque Online (Excel):</label>
-          <input id="online-xls" type="file" accept=".xls,.xlsx">
-        </div>
-        <div class="row" style="margin-top:14px;">
-          <button class="btn" onclick="gerarRelatorio()">Comparar e Gerar Relatório (HTML)</button>
-          <button class="btn btn-green" onclick="exportarEstoque()">Exportar Planilha ESTOQUE (ERP)</button>
-          <span id="cmp-status" class="status"></span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>2. Atualização de Custo (Tiny)</h2>
-        <div class="row"><label style="min-width:130px;font-weight:600;">Custo Parte 1:</label><input id="cost-1" type="file" accept=".xls,.xlsx"></div>
-        <div class="row"><label style="min-width:130px;font-weight:600;">Parte 2 (opcional):</label><input id="cost-2" type="file" accept=".xls,.xlsx"></div>
-        <div class="row"><label style="min-width:130px;font-weight:600;">Parte 3 (opcional):</label><input id="cost-3" type="file" accept=".xls,.xlsx"></div>
-        <div class="row" style="margin-top:14px;">
-          <button class="btn btn-amber" onclick="exportarCusto()">Exportar Planilha CUSTO (ERP)</button>
-          <span id="cost-status" class="status"></span>
-        </div>
+        <h2>Atualização de estoque e custo</h2>
+        <p style="font-size:13px;color:#4b5563;">
+          Use os botões no topo da página: <b>Autenticar Tiny</b> para autorizar o acesso
+          e <b>Enviar estoque físico</b> para abrir a tela de análise e gravação.
+        </p>
       </div>
     </div>
 
