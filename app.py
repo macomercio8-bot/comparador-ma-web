@@ -1406,6 +1406,112 @@ def _set_merged_safe(ws, r: int, c: int, val):
 
     cell.value = val
 
+_MESES_PT = {
+    "janeiro": 1, "fevereiro": 2, "março": 3, "marco": 3, "abril": 4,
+    "maio": 5, "junho": 6, "julho": 7, "agosto": 8, "setembro": 9,
+    "outubro": 10, "novembro": 11, "dezembro": 12,
+}
+
+
+def _data_fim_vigencia(valor):
+    """Extrai a data final do texto de vigencia da planilha do Mercado Livre."""
+    if valor is None:
+        return None
+    if isinstance(valor, datetime):
+        return valor.date()
+    if hasattr(valor, "year") and hasattr(valor, "month") and hasattr(valor, "day"):
+        try:
+            return datetime(valor.year, valor.month, valor.day).date()
+        except Exception:  # noqa: BLE001
+            return None
+
+    txt = str(valor).strip().lower()
+    if not txt:
+        return None
+
+    alvo = txt.split(" a ")[-1]
+
+    m = re.search(r"(\d{1,2})\s+de\s+([a-zç]+)\s+de\s+(\d{4})", alvo)
+    if m:
+        mes = _MESES_PT.get(m.group(2))
+        if mes:
+            try:
+                return datetime(int(m.group(3)), mes, int(m.group(1))).date()
+            except ValueError:
+                return None
+
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", alvo)
+    if m:
+        dia, mes, ano = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if ano < 100:
+            ano += 2000
+        try:
+            return datetime(ano, mes, dia).date()
+        except ValueError:
+            return None
+
+    m = re.search(r"(\d{1,2})/(\d{1,2})", alvo)
+    if m:
+        dia, mes = int(m.group(1)), int(m.group(2))
+        hoje = datetime.now().date()
+        ano = hoje.year if mes >= hoje.month else hoje.year + 1
+        try:
+            return datetime(ano, mes, dia).date()
+        except ValueError:
+            return None
+
+    return None
+
+
+def _salvar_vigencia(dia) -> None:
+    try:
+        import tiny_sync
+
+        if not tiny_sync._gh_ativo():
+            return
+        _, sha = tiny_sync._gh_ler("promo_vigencia.json")
+        tiny_sync._gh_gravar(
+            "promo_vigencia.json",
+            {"fim": dia.isoformat()},
+            sha,
+            "promo: data de encerramento",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ler_vigencia():
+    try:
+        import tiny_sync
+
+        if not tiny_sync._gh_ativo():
+            return None
+        dados, _ = tiny_sync._gh_ler("promo_vigencia.json")
+        if isinstance(dados, dict):
+            return dados.get("fim") or None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+@app.get("/api/promo/aviso")
+def promo_aviso(request: Request, x_app_password: Optional[str] = Header(default=None)):
+    check_auth(request, x_app_password)
+    fim_txt = _ler_vigencia()
+    if not fim_txt:
+        return {"tem_data": False}
+    try:
+        fim = datetime.strptime(str(fim_txt), "%Y-%m-%d").date()
+    except ValueError:
+        return {"tem_data": False}
+    hoje = datetime.now().date()
+    return {
+        "tem_data": True,
+        "fim": fim.strftime("%d/%m/%Y"),
+        "dias": (fim - hoje).days,
+    }
+
+
 @app.post("/api/promocao/sincronizar")
 async def sincronizar_promocao(
     request: Request,
@@ -1493,9 +1599,16 @@ async def sincronizar_promocao(
         c_pct_n = next((v for k, v in h_new.items() if "porcentagem" in k), 7)
         c_fin_n = next((v for k, v in h_new.items() if "preço final" in k), 8)
         c_act_n = next((v for k, v in h_new.items() if "fazer com este an" in k), 16)
+        c_vig_n = next((v for k, v in h_new.items() if "vig" in k), -1)
 
         total_participar_nova = 0
+        maior_fim = None
         for r in range(r_new + 1, ws_new.max_row + 1):
+            if c_vig_n > 0:
+                d = _data_fim_vigencia(ws_new.cell(r, c_vig_n).value)
+                if d and (maior_fim is None or d > maior_fim):
+                    maior_fim = d
+
             mlb = _chave(ws_new.cell(r, c_mlb_n).value)
             sku = _chave(ws_new.cell(r, c_sku_n).value)
             rec = por_mlb.get(mlb) or por_sku.get(sku)
@@ -1509,6 +1622,9 @@ async def sincronizar_promocao(
                 total_participar_nova += 1
             else:
                 _set_merged_safe(ws_new, r, c_act_n, "Não participar")
+
+        if maior_fim:
+            _salvar_vigencia(maior_fim)
 
         out = io.BytesIO()
         wb_new.save(out)
@@ -1878,6 +1994,9 @@ def home():
     th, td { border-bottom: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; }
     th { background: #f8fafc; font-weight: 600; }
     .status { font-size: 13px; font-weight: 600; color: #155e35; }
+    .aviso { padding: 14px 18px; border-radius: 10px; margin-bottom: 14px; font-size: 14px; font-weight: 700; border-left: 6px solid #17325c; background: #eef2f7; color: #17325c; }
+    .aviso.urgente { background: #fee2e2; border-left-color: #dc2626; color: #991b1b; }
+    .aviso.vencido { background: #f3f4f6; border-left-color: #6b7280; color: #374151; }
   </style>
 </head>
 <body>
@@ -1912,6 +2031,7 @@ def home():
       </div>
 
     </div>
+    <div id="promo-aviso" class="aviso" style="display:none;"></div>
 
     <div class="tabs">
       <button class="tab active" onclick="showTab('cmp', this)">Comparador / ERP</button>
@@ -1997,6 +2117,7 @@ def home():
         document.getElementById('login-screen').style.display = 'none';
         document.getElementById('app-screen').style.display = 'block';
         loadRules();
+        carregarAvisoPromo();
       } else {
         document.getElementById('login-screen').style.display = 'flex';
         document.getElementById('app-screen').style.display = 'none';
@@ -2028,6 +2149,32 @@ def home():
       await fetch('/api/logout', { method: 'POST' });
       document.getElementById('login-pass').value = '';
       await checkSession();
+    }
+
+    async function carregarAvisoPromo() {
+      const el = document.getElementById('promo-aviso');
+      try {
+        const r = await fetch('/api/promo/aviso');
+        if (!r.ok) return;
+        const d = await r.json();
+        if (!d.tem_data) {
+          el.className = 'aviso';
+          el.textContent = 'Promoção Mercado Livre: ainda não tenho a data de encerramento. Rode a sincronização na aba "Atualizar Promoção" e a data aparece aqui.';
+        } else if (d.dias > 1) {
+          el.className = 'aviso';
+          el.textContent = 'Promoção Mercado Livre encerra em ' + d.fim + ' (faltam ' + d.dias + ' dias).';
+        } else if (d.dias === 1) {
+          el.className = 'aviso urgente';
+          el.textContent = 'ATENÇÃO: a promoção encerra AMANHÃ (' + d.fim + '). Baixe hoje a planilha da promoção antiga no Mercado Livre — depois de encerrar ela some.';
+        } else if (d.dias === 0) {
+          el.className = 'aviso urgente';
+          el.textContent = 'ATENÇÃO: a promoção encerra HOJE (' + d.fim + '). Baixe agora a planilha da promoção antiga no Mercado Livre.';
+        } else {
+          el.className = 'aviso vencido';
+          el.textContent = 'A promoção que encerrava em ' + d.fim + ' já acabou. Baixe a planilha antiga e gere a nova promoção.';
+        }
+        el.style.display = 'block';
+      } catch (e) {}
     }
 
     function showTab(id, btn) {
@@ -2309,8 +2456,9 @@ def home():
     const antiga = parseInt(r.headers.get('X-Participar-Antiga') || '0', 10);
     const nova = parseInt(r.headers.get('X-Participar-Nova') || '0', 10);
     st.textContent = 'Promoção antiga: ' + antiga + ' participando · Nova promoção: ' + nova + ' participando'
-      + (antiga === nova ? ' — iguais' : ' — diferença de ' + Math.abs(antiga - nova));
-    }
+        + (antiga === nova ? ' - iguais' : ' - diferença de ' + Math.abs(antiga - nova));
+    carregarAvisoPromo();
+  }
 
     checkSession();
   </script>
