@@ -338,10 +338,6 @@ def _save_json(path: str, data) -> None:
 
 
 def _regras():
-
-
-
-def _regras():
     extras_raw = _load_json(EXTRAS_FILE, {}) or {}
     ignored_raw = _load_json(IGNORED_FILE, {}) or {}
     shared_raw = _load_json(SHARED_FILE, []) or []
